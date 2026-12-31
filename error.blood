@@ -1,0 +1,754 @@
+/// Zero-allocation error taxonomy (`WireError`), byte-order & endian primitives,
+/// X11 core wire constants (opcodes, events, errors, masks), and checked helpers.
+///
+/// All error variants and core wire primitives are `@derive(Copy, Eq, Show)` so
+/// zero-allocation parsers and `@budget(max_heap_allocs: 0)` callers stay heap-free.
+namespace x11rb_wire
+
+// ---------------------------------------------------------------------------
+// Protocol Byte Order & Core Framing Constants
+// ---------------------------------------------------------------------------
+
+/// Wire byte-order tag for LSB-first (little-endian): ASCII `'l'` (`0x6C`).
+pub const BYTE_ORDER_LSB: u8 = 0x6Cu8
+/// Wire byte-order tag for MSB-first (big-endian): ASCII `'B'` (`0x42`).
+pub const BYTE_ORDER_MSB: u8 = 0x42u8
+
+/// Server response type for X11 Errors.
+pub const RESPONSE_ERROR: u8 = 0u8
+/// Server response type for X11 Replies.
+pub const RESPONSE_REPLY: u8 = 1u8
+/// High bit on event `response_type` indicating the event came from `SendEvent`.
+pub const SEND_EVENT_MASK: u8 = 0x80u8
+/// Low 7-bit mask extracting the canonical event opcode from `response_type`.
+pub const EVENT_CODE_MASK: u8 = 0x7Fu8
+
+/// Minimal fixed length in bytes of any X11 server-to-client packet (error, reply, event).
+pub const MIN_PACKET_LEN: u64 = 32u64
+
+/// Connection setup response statuses.
+pub const SETUP_FAILED: u8 = 0u8
+pub const SETUP_SUCCESS: u8 = 1u8
+pub const SETUP_AUTHENTICATE: u8 = 2u8
+
+// ---------------------------------------------------------------------------
+// Core X11 Event Opcodes (`2..=35`)
+// ---------------------------------------------------------------------------
+
+pub const EVENT_KEY_PRESS: u8 = 2u8
+pub const EVENT_KEY_RELEASE: u8 = 3u8
+pub const EVENT_BUTTON_PRESS: u8 = 4u8
+pub const EVENT_BUTTON_RELEASE: u8 = 5u8
+pub const EVENT_MOTION_NOTIFY: u8 = 6u8
+pub const EVENT_ENTER_NOTIFY: u8 = 7u8
+pub const EVENT_LEAVE_NOTIFY: u8 = 8u8
+pub const EVENT_FOCUS_IN: u8 = 9u8
+pub const EVENT_FOCUS_OUT: u8 = 10u8
+pub const EVENT_KEYMAP_NOTIFY: u8 = 11u8
+pub const EVENT_EXPOSE: u8 = 12u8
+pub const EVENT_GRAPHICS_EXPOSURE: u8 = 13u8
+pub const EVENT_NO_EXPOSURE: u8 = 14u8
+pub const EVENT_VISIBILITY_NOTIFY: u8 = 15u8
+pub const EVENT_CREATE_NOTIFY: u8 = 16u8
+pub const EVENT_DESTROY_NOTIFY: u8 = 17u8
+pub const EVENT_UNMAP_NOTIFY: u8 = 18u8
+pub const EVENT_MAP_NOTIFY: u8 = 19u8
+pub const EVENT_MAP_REQUEST: u8 = 20u8
+pub const EVENT_REPARENT_NOTIFY: u8 = 21u8
+pub const EVENT_CONFIGURE_NOTIFY: u8 = 22u8
+pub const EVENT_CONFIGURE_REQUEST: u8 = 23u8
+pub const EVENT_GRAVITY_NOTIFY: u8 = 24u8
+pub const EVENT_RESIZE_REQUEST: u8 = 25u8
+pub const EVENT_CIRCULATE_NOTIFY: u8 = 26u8
+pub const EVENT_CIRCULATE_REQUEST: u8 = 27u8
+pub const EVENT_PROPERTY_NOTIFY: u8 = 28u8
+pub const EVENT_SELECTION_CLEAR: u8 = 29u8
+pub const EVENT_SELECTION_REQUEST: u8 = 30u8
+pub const EVENT_SELECTION_NOTIFY: u8 = 31u8
+pub const EVENT_COLORMAP_NOTIFY: u8 = 32u8
+pub const EVENT_CLIENT_MESSAGE: u8 = 33u8
+pub const EVENT_MAPPING_NOTIFY: u8 = 34u8
+pub const EVENT_GE_GENERIC: u8 = 35u8
+
+// ---------------------------------------------------------------------------
+// Core X11 Error Codes (`1..=17`)
+// ---------------------------------------------------------------------------
+
+pub const ERROR_REQUEST: u8 = 1u8
+pub const ERROR_VALUE: u8 = 2u8
+pub const ERROR_WINDOW: u8 = 3u8
+pub const ERROR_PIXMAP: u8 = 4u8
+pub const ERROR_ATOM: u8 = 5u8
+pub const ERROR_CURSOR: u8 = 6u8
+pub const ERROR_FONT: u8 = 7u8
+pub const ERROR_MATCH: u8 = 8u8
+pub const ERROR_DRAWABLE: u8 = 9u8
+pub const ERROR_ACCESS: u8 = 10u8
+pub const ERROR_ALLOC: u8 = 11u8
+pub const ERROR_COLORMAP: u8 = 12u8
+pub const ERROR_G_CONTEXT: u8 = 13u8
+pub const ERROR_ID_CHOICE: u8 = 14u8
+pub const ERROR_NAME: u8 = 15u8
+pub const ERROR_LENGTH: u8 = 16u8
+pub const ERROR_IMPLEMENTATION: u8 = 17u8
+
+// ---------------------------------------------------------------------------
+// Core X11 Request Major Opcodes
+// ---------------------------------------------------------------------------
+
+pub const REQ_CREATE_WINDOW: u8 = 1u8
+pub const REQ_CHANGE_WINDOW_ATTRIBUTES: u8 = 2u8
+pub const REQ_GET_WINDOW_ATTRIBUTES: u8 = 3u8
+pub const REQ_DESTROY_WINDOW: u8 = 4u8
+pub const REQ_DESTROY_SUBWINDOWS: u8 = 5u8
+pub const REQ_CHANGE_SAVE_SET: u8 = 6u8
+pub const REQ_REPARENT_WINDOW: u8 = 7u8
+pub const REQ_MAP_WINDOW: u8 = 8u8
+pub const REQ_MAP_SUBWINDOWS: u8 = 9u8
+pub const REQ_UNMAP_WINDOW: u8 = 10u8
+pub const REQ_UNMAP_SUBWINDOWS: u8 = 11u8
+pub const REQ_CONFIGURE_WINDOW: u8 = 12u8
+pub const REQ_CIRCULATE_WINDOW: u8 = 13u8
+pub const REQ_GET_GEOMETRY: u8 = 14u8
+pub const REQ_QUERY_TREE: u8 = 15u8
+pub const REQ_INTERN_ATOM: u8 = 16u8
+pub const REQ_GET_ATOM_NAME: u8 = 17u8
+pub const REQ_CHANGE_PROPERTY: u8 = 18u8
+pub const REQ_DELETE_PROPERTY: u8 = 19u8
+pub const REQ_GET_PROPERTY: u8 = 20u8
+pub const REQ_LIST_PROPERTIES: u8 = 21u8
+pub const REQ_SET_SELECTION_OWNER: u8 = 22u8
+pub const REQ_GET_SELECTION_OWNER: u8 = 23u8
+pub const REQ_CONVERT_SELECTION: u8 = 24u8
+pub const REQ_SEND_EVENT: u8 = 25u8
+pub const REQ_QUERY_POINTER: u8 = 38u8
+pub const REQ_CREATE_PIXMAP: u8 = 53u8
+pub const REQ_FREE_PIXMAP: u8 = 54u8
+pub const REQ_CREATE_GC: u8 = 55u8
+pub const REQ_CHANGE_GC: u8 = 56u8
+pub const REQ_FREE_GC: u8 = 60u8
+pub const REQ_POLY_FILL_RECTANGLE: u8 = 70u8
+pub const REQ_PUT_IMAGE: u8 = 72u8
+pub const REQ_QUERY_EXTENSION: u8 = 98u8
+pub const REQ_LIST_EXTENSIONS: u8 = 99u8
+pub const REQ_GET_KEYBOARD_MAPPING: u8 = 101u8
+pub const REQ_NO_OPERATION: u8 = 127u8
+
+// ---------------------------------------------------------------------------
+// Core X11 Bitmasks & Enumerants
+// ---------------------------------------------------------------------------
+
+/// `CW` (`CreateWindow` / `ChangeWindowAttributes`) attribute mask bits (`0..=14`).
+pub const CW_BACK_PIXMAP: u32 = 1u32 << 0u32
+pub const CW_BACK_PIXEL: u32 = 1u32 << 1u32
+pub const CW_BORDER_PIXMAP: u32 = 1u32 << 2u32
+pub const CW_BORDER_PIXEL: u32 = 1u32 << 3u32
+pub const CW_BIT_GRAVITY: u32 = 1u32 << 4u32
+pub const CW_WIN_GRAVITY: u32 = 1u32 << 5u32
+pub const CW_BACKING_STORE: u32 = 1u32 << 6u32
+pub const CW_BACKING_PLANES: u32 = 1u32 << 7u32
+pub const CW_BACKING_PIXEL: u32 = 1u32 << 8u32
+pub const CW_OVERRIDE_REDIRECT: u32 = 1u32 << 9u32
+pub const CW_SAVE_UNDER: u32 = 1u32 << 10u32
+pub const CW_EVENT_MASK: u32 = 1u32 << 11u32
+pub const CW_DONT_PROPAGATE: u32 = 1u32 << 12u32
+pub const CW_COLORMAP: u32 = 1u32 << 13u32
+pub const CW_CURSOR: u32 = 1u32 << 14u32
+pub const CW_ALL_MASK: u32 = 0x7FFFu32
+
+/// `ConfigWindow` (`ConfigureWindow`) attribute mask bits (`0..=6`).
+pub const CONFIG_WINDOW_X: u16 = 1u16 << 0u16
+pub const CONFIG_WINDOW_Y: u16 = 1u16 << 1u16
+pub const CONFIG_WINDOW_WIDTH: u16 = 1u16 << 2u16
+pub const CONFIG_WINDOW_HEIGHT: u16 = 1u16 << 3u16
+pub const CONFIG_WINDOW_BORDER_WIDTH: u16 = 1u16 << 4u16
+pub const CONFIG_WINDOW_SIBLING: u16 = 1u16 << 5u16
+pub const CONFIG_WINDOW_STACK_MODE: u16 = 1u16 << 6u16
+pub const CONFIG_WINDOW_ALL_MASK: u16 = 0x007Fu16
+
+/// `GC` (`CreateGC` / `ChangeGC`) attribute mask bits (`0..=22`).
+pub const GC_FUNCTION: u32 = 1u32 << 0u32
+pub const GC_PLANE_MASK: u32 = 1u32 << 1u32
+pub const GC_FOREGROUND: u32 = 1u32 << 2u32
+pub const GC_BACKGROUND: u32 = 1u32 << 3u32
+pub const GC_LINE_WIDTH: u32 = 1u32 << 4u32
+pub const GC_LINE_STYLE: u32 = 1u32 << 5u32
+pub const GC_CAP_STYLE: u32 = 1u32 << 6u32
+pub const GC_JOIN_STYLE: u32 = 1u32 << 7u32
+pub const GC_FILL_STYLE: u32 = 1u32 << 8u32
+pub const GC_FILL_RULE: u32 = 1u32 << 9u32
+pub const GC_TILE: u32 = 1u32 << 10u32
+pub const GC_STIPPLE: u32 = 1u32 << 11u32
+pub const GC_TILE_STIPPLE_ORIGIN_X: u32 = 1u32 << 12u32
+pub const GC_TILE_STIPPLE_ORIGIN_Y: u32 = 1u32 << 13u32
+pub const GC_FONT: u32 = 1u32 << 14u32
+pub const GC_SUBWINDOW_MODE: u32 = 1u32 << 15u32
+pub const GC_GRAPHICS_EXPOSURES: u32 = 1u32 << 16u32
+pub const GC_CLIP_ORIGIN_X: u32 = 1u32 << 17u32
+pub const GC_CLIP_ORIGIN_Y: u32 = 1u32 << 18u32
+pub const GC_CLIP_MASK: u32 = 1u32 << 19u32
+pub const GC_DASH_OFFSET: u32 = 1u32 << 20u32
+pub const GC_DASH_LIST: u32 = 1u32 << 21u32
+pub const GC_ARC_MODE: u32 = 1u32 << 22u32
+pub const GC_ALL_MASK: u32 = 0x007F_FFFFu32
+
+/// `WindowClass` values.
+pub const WINDOW_CLASS_COPY_FROM_PARENT: u16 = 0u16
+pub const WINDOW_CLASS_INPUT_OUTPUT: u16 = 1u16
+pub const WINDOW_CLASS_INPUT_ONLY: u16 = 2u16
+
+/// `PropMode` values for `ChangeProperty`.
+pub const PROP_MODE_REPLACE: u8 = 0u8
+pub const PROP_MODE_PREPEND: u8 = 1u8
+pub const PROP_MODE_APPEND: u8 = 2u8
+
+/// `ImageFormat` values for `PutImage`.
+pub const IMAGE_FORMAT_XY_BITMAP: u8 = 0u8
+pub const IMAGE_FORMAT_XY_PIXMAP: u8 = 1u8
+pub const IMAGE_FORMAT_Z_PIXMAP: u8 = 2u8
+
+/// `VisualClass` values.
+pub const VISUAL_CLASS_STATIC_GRAY: u8 = 0u8
+pub const VISUAL_CLASS_GRAY_SCALE: u8 = 1u8
+pub const VISUAL_CLASS_STATIC_COLOR: u8 = 2u8
+pub const VISUAL_CLASS_PSEUDO_COLOR: u8 = 3u8
+pub const VISUAL_CLASS_TRUE_COLOR: u8 = 4u8
+pub const VISUAL_CLASS_DIRECT_COLOR: u8 = 5u8
+
+/// `StackMode` values.
+pub const STACK_MODE_ABOVE: u8 = 0u8
+pub const STACK_MODE_BELOW: u8 = 1u8
+pub const STACK_MODE_TOP_IF: u8 = 2u8
+pub const STACK_MODE_BOTTOM_IF: u8 = 3u8
+pub const STACK_MODE_OPPOSITE: u8 = 4u8
+
+/// `MapState` values.
+pub const MAP_STATE_UNMAPPED: u8 = 0u8
+pub const MAP_STATE_UNVIEWABLE: u8 = 1u8
+pub const MAP_STATE_VIEWABLE: u8 = 2u8
+
+/// `EventMask` commonly used bits.
+pub const EVENT_MASK_KEY_PRESS: u32 = 1u32 << 0u32
+pub const EVENT_MASK_KEY_RELEASE: u32 = 1u32 << 1u32
+pub const EVENT_MASK_BUTTON_PRESS: u32 = 1u32 << 2u32
+pub const EVENT_MASK_BUTTON_RELEASE: u32 = 1u32 << 3u32
+pub const EVENT_MASK_ENTER_WINDOW: u32 = 1u32 << 4u32
+pub const EVENT_MASK_LEAVE_WINDOW: u32 = 1u32 << 5u32
+pub const EVENT_MASK_POINTER_MOTION: u32 = 1u32 << 6u32
+pub const EVENT_MASK_EXPOSURE: u32 = 1u32 << 15u32
+pub const EVENT_MASK_STRUCTURE_NOTIFY: u32 = 1u32 << 17u32
+pub const EVENT_MASK_SUBSTRUCTURE_NOTIFY: u32 = 1u32 << 19u32
+pub const EVENT_MASK_SUBSTRUCTURE_REDIRECT: u32 = 1u32 << 20u32
+pub const EVENT_MASK_FOCUS_CHANGE: u32 = 1u32 << 21u32
+pub const EVENT_MASK_PROPERTY_CHANGE: u32 = 1u32 << 22u32
+
+// ---------------------------------------------------------------------------
+// ByteOrder, ErrorKind, and WireError
+// ---------------------------------------------------------------------------
+
+/// X11 connection wire byte order negotiated in `SetupRequest`.
+@derive(Copy, Eq, Show)
+pub enum ByteOrder {
+    /// LSB-first (little-endian), wire tag `0x6C` (`'l'`).
+    LsbFirst
+    /// MSB-first (big-endian), wire tag `0x42` (`'B'`).
+    MsbFirst
+}
+
+/// Decode a raw byte-order tag (`0x6C` or `0x42`) into `ByteOrder`.
+@inline(always)
+pub fn ByteOrder.from_raw(raw: u8) -> ByteOrder fails { WireError } {
+    if raw == BYTE_ORDER_LSB {
+        .LsbFirst
+    } else if raw == BYTE_ORDER_MSB {
+        .MsbFirst
+    } else {
+        fail .InvalidByteOrder { found: raw }
+    }
+}
+
+/// Encode `ByteOrder` to its X11 wire tag (`0x6C` or `0x42`).
+@inline(always)
+pub fn ByteOrder.to_raw(o: ByteOrder) -> u8 {
+    match o {
+        .LsbFirst => BYTE_ORDER_LSB,
+        .MsbFirst => BYTE_ORDER_MSB,
+    }
+}
+
+/// Symbolic X11 core error classification (codes `1..=17`) or extension/unknown error.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Request
+    Value
+    Window
+    Pixmap
+    Atom
+    Cursor
+    Font
+    Match
+    Drawable
+    Access
+    Alloc
+    Colormap
+    GContext
+    IdChoice
+    Name
+    Length
+    Implementation
+    Unknown { pub code: u8 }
+}
+
+/// Map a raw X11 wire `error_code` (`1..=17`, or extension code) into `ErrorKind`.
+@inline(always)
+pub fn ErrorKind.from_code(code: u8) -> ErrorKind {
+    match code {
+        1u8 => .Request,
+        2u8 => .Value,
+        3u8 => .Window,
+        4u8 => .Pixmap,
+        5u8 => .Atom,
+        6u8 => .Cursor,
+        7u8 => .Font,
+        8u8 => .Match,
+        9u8 => .Drawable,
+        10u8 => .Access,
+        11u8 => .Alloc,
+        12u8 => .Colormap,
+        13u8 => .GContext,
+        14u8 => .IdChoice,
+        15u8 => .Name,
+        16u8 => .Length,
+        17u8 => .Implementation,
+        _ => .Unknown { code },
+    }
+}
+
+/// Convert `ErrorKind` back to its raw wire error code byte.
+@inline(always)
+pub fn ErrorKind.to_code(k: ErrorKind) -> u8 {
+    match k {
+        .Request => 1u8,
+        .Value => 2u8,
+        .Window => 3u8,
+        .Pixmap => 4u8,
+        .Atom => 5u8,
+        .Cursor => 6u8,
+        .Font => 7u8,
+        .Match => 8u8,
+        .Drawable => 9u8,
+        .Access => 10u8,
+        .Alloc => 11u8,
+        .Colormap => 12u8,
+        .GContext => 13u8,
+        .IdChoice => 14u8,
+        .Name => 15u8,
+        .Length => 16u8,
+        .Implementation => 17u8,
+        .Unknown { code } => code,
+    }
+}
+
+/// All recoverable parsing, framing, validation, and encoding errors in `x11rb_wire`.
+@derive(Copy, Eq, Show)
+pub enum WireError {
+    /// Input buffer ended before the required byte count was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Checked integer arithmetic overflowed `u64` or protocol bounds.
+    IntegerOverflow
+    /// Invalid `SetupRequest` byte-order byte (expected `0x6C` `'l'` or `0x42` `'B'`).
+    InvalidByteOrder { pub found: u8 }
+    /// Invalid `SetupResponse` status byte (expected `0`, `1`, or `2`).
+    InvalidSetupStatus { pub status: u8 }
+    /// `Setup` / `SetupFailed` / `SetupAuthenticate` declared length inconsistent with body or buffer.
+    InvalidSetupLength { pub declared_bytes: u64, pub available: u64 }
+    /// Packet `response_type` did not match the expected category (e.g. `0` error, `1` reply).
+    InvalidResponseType { pub expected: u8, pub found: u8 }
+    /// Event code (low 7 bits of `response_type`) was not a recognized core event (`2..=35`).
+    InvalidEventCode { pub code: u8 }
+    /// Reply declared `32 + 4 * length` exceeded available buffer or did not cover inner fields.
+    InvalidReplyLength { pub declared_bytes: u64, pub available: u64 }
+    /// Property `format` byte was not `0`, `8`, `16`, or `32`, or payload length was misaligned.
+    InvalidPropertyFormat { pub format: u8 }
+    /// `ClientMessage` `format` byte was not `8`, `16`, or `32`.
+    InvalidClientMessageFormat { pub format: u8 }
+    /// Request header had zero length without BigRequests, length `< 2` with BigRequests, or wrong opcode.
+    InvalidRequestHeader { pub major_opcode: u8, pub length: u16 }
+    /// BigRequests extended length was `< 2` or overflowed.
+    InvalidBigRequestLength { pub length: u32 }
+    /// Serialized request exceeded maximum non-BigRequests length (`u16::MAX` 4-byte units) or payload limit.
+    RequestTooLarge { pub byte_len: u64 }
+    /// `value_mask` contained unknown high bits or its popcount did not match `values.len()`.
+    InvalidValueMask { pub mask: u32, pub expected_values: u64, pub actual_values: u64 }
+    /// Destination slice passed to `SliceX11Writer` or slice encoder was too small.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Input or payload size violated X11 4-byte or element-width alignment constraints.
+    InvalidAlignment { pub expected: u64, pub actual: u64 }
+    /// `.Xauthority` entry was truncated mid-record.
+    InvalidAuthEntry { pub offset: u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic, Padding, Popcount & Endian Primitives
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { WireError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { WireError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Number of padding bytes (`0..=3`) required to pad `n` to a 4-byte X11 boundary.
+@inline(always)
+pub fn pad4_len(n: u64) -> u64 {
+    (4u64 - (n & 3u64)) & 3u64
+}
+
+/// Round `n` up to the next 4-byte X11 boundary with overflow check.
+@inline(always)
+pub fn align4_u64(n: u64) -> u64 fails { WireError } {
+    checked_add_u64(n, pad4_len(n))?
+}
+
+/// Count set bits in a 32-bit value mask (SWAR popcount, 0 heap allocs).
+@inline(always)
+pub fn popcount_u32(v0: u32) -> u64 {
+    let v: u32 = v0
+    let c: u64 = 0u64
+    while v != 0u32 {
+        v = v & (v - 1u32)
+        c += 1u64
+    }
+    c
+}
+
+/// Zero-allocation byte-slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Ensure `buf.len() >= needed`, failing with `WireError.Truncated` otherwise.
+@inline(always)
+pub fn require_len(buf: [u8], needed: u64) fails { WireError } {
+    if buf.len() < needed {
+        fail .Truncated { needed, available: buf.len() }
+    }
+}
+
+/// Load a `u16` in the specified X11 `ByteOrder` at byte offset `at` (caller ensures `at + 2 <= buf.len()`).
+@inline(always)
+pub fn load_u16(buf: [u8], at: u64, order: ByteOrder) -> u16 {
+    let b0: u16 = buf[at].to_u16()
+    let b1: u16 = buf[at + 1u64].to_u16()
+    match order {
+        .LsbFirst => b0 | (b1 << 8u16),
+        .MsbFirst => (b0 << 8u16) | b1,
+    }
+}
+
+/// Load an `i16` in the specified X11 `ByteOrder` at byte offset `at`.
+@inline(always)
+pub fn load_i16(buf: [u8], at: u64, order: ByteOrder) -> i16 {
+    load_u16(buf, at, order).to_i16()
+}
+
+/// Load a `u32` in the specified X11 `ByteOrder` at byte offset `at` (caller ensures `at + 4 <= buf.len()`).
+@inline(always)
+pub fn load_u32(buf: [u8], at: u64, order: ByteOrder) -> u32 {
+    let b0: u32 = buf[at].to_u32()
+    let b1: u32 = buf[at + 1u64].to_u32()
+    let b2: u32 = buf[at + 2u64].to_u32()
+    let b3: u32 = buf[at + 3u64].to_u32()
+    match order {
+        .LsbFirst => b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32),
+        .MsbFirst => (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3,
+    }
+}
+
+/// Load an `i32` in the specified X11 `ByteOrder` at byte offset `at`.
+@inline(always)
+pub fn load_i32(buf: [u8], at: u64, order: ByteOrder) -> i32 {
+    load_u32(buf, at, order).to_i32()
+}
+
+/// Load a big-endian `u16` at byte offset `at` (used by `.Xauthority`).
+@inline(always)
+pub fn load_u16_be(buf: [u8], at: u64) -> u16 {
+    (buf[at].to_u16() << 8u16) | buf[at + 1u64].to_u16()
+}
+
+/// Store a `u16` in the specified `ByteOrder` at `dst[at..at + 2]`.
+@inline(always)
+pub fn store_u16(mut dst: [u8], at: u64, v: u16, order: ByteOrder) {
+    let lo: u8 = (v & 0xFFu16).to_u8()
+    let hi: u8 = ((v >> 8u16) & 0xFFu16).to_u8()
+    match order {
+        .LsbFirst => {
+            dst[at] = lo
+            dst[at + 1u64] = hi
+        },
+        .MsbFirst => {
+            dst[at] = hi
+            dst[at + 1u64] = lo
+        },
+    }
+}
+
+/// Store a `u32` in the specified `ByteOrder` at `dst[at..at + 4]`.
+@inline(always)
+pub fn store_u32(mut dst: [u8], at: u64, v: u32, order: ByteOrder) {
+    let b0: u8 = (v & 0xFFu32).to_u8()
+    let b1: u8 = ((v >> 8u32) & 0xFFu32).to_u8()
+    let b2: u8 = ((v >> 16u32) & 0xFFu32).to_u8()
+    let b3: u8 = ((v >> 24u32) & 0xFFu32).to_u8()
+    match order {
+        .LsbFirst => {
+            dst[at] = b0
+            dst[at + 1u64] = b1
+            dst[at + 2u64] = b2
+            dst[at + 3u64] = b3
+        },
+        .MsbFirst => {
+            dst[at] = b3
+            dst[at + 1u64] = b2
+            dst[at + 2u64] = b1
+            dst[at + 3u64] = b0
+        },
+    }
+}
+
+/// Append a `u16` in the specified `ByteOrder` to `std.bytes.Bytes`.
+@inline(always)
+pub fn push_u16_order(mut b: std.bytes.Bytes, v: u16, order: ByteOrder) {
+    match order {
+        .LsbFirst => b.push_u16_le(v),
+        .MsbFirst => b.push_u16_be(v),
+    }
+}
+
+/// Append a `u32` in the specified `ByteOrder` to `std.bytes.Bytes`.
+@inline(always)
+pub fn push_u32_order(mut b: std.bytes.Bytes, v: u32, order: ByteOrder) {
+    match order {
+        .LsbFirst => b.push_u32_le(v),
+        .MsbFirst => b.push_u32_be(v),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Zero-Allocation Numeric Slice Iterators (`@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over packed 16-bit unsigned integers in an X11 wire slice.
+@derive(Copy)
+pub struct U16Iter {
+    priv data: [u8]
+    priv pos: u64
+    priv order: ByteOrder
+}
+
+/// Create a `U16Iter` over `data` (length should be a multiple of 2).
+@inline(always)
+pub fn U16Iter.new(data: [u8], order: ByteOrder) -> U16Iter {
+    U16Iter { data, pos: 0u64, order }
+}
+
+/// Number of `u16` elements remaining.
+@inline(always)
+pub fn U16Iter.remaining(it: U16Iter) -> u64 {
+    (it.data.len() - it.pos) / 2u64
+}
+
+/// Yield the next `u16` element, or `.None` at the end.
+@inline(always)
+pub fn U16Iter.next(mut it: U16Iter) -> Option<u16> {
+    if it.data.len() - it.pos < 2u64 {
+        return .None
+    }
+    let v: u16 = load_u16(it.data, it.pos, it.order)
+    it.pos += 2u64
+    .Some(v)
+}
+
+/// Zero-allocation iterator over packed 32-bit unsigned integers (Window IDs, Keysyms, ValueLists).
+@derive(Copy)
+pub struct U32Iter {
+    priv data: [u8]
+    priv pos: u64
+    priv order: ByteOrder
+}
+
+/// Create a `U32Iter` over `data` (length should be a multiple of 4).
+@inline(always)
+pub fn U32Iter.new(data: [u8], order: ByteOrder) -> U32Iter {
+    U32Iter { data, pos: 0u64, order }
+}
+
+/// Number of `u32` elements remaining.
+@inline(always)
+pub fn U32Iter.remaining(it: U32Iter) -> u64 {
+    (it.data.len() - it.pos) / 4u64
+}
+
+/// Yield the next `u32` element, or `.None` at the end.
+@inline(always)
+pub fn U32Iter.next(mut it: U32Iter) -> Option<u32> {
+    if it.data.len() - it.pos < 4u64 {
+        return .None
+    }
+    let v: u32 = load_u32(it.data, it.pos, it.order)
+    it.pos += 4u64
+    .Some(v)
+}
+
+/// Return the canonical core X11 request name for major opcodes `1..=127` (or `.None` if unknown/extension).
+pub fn core_request_name(major_opcode: u8) -> Option<str> {
+    match major_opcode {
+        1u8 => .Some("CreateWindow"),
+        2u8 => .Some("ChangeWindowAttributes"),
+        3u8 => .Some("GetWindowAttributes"),
+        4u8 => .Some("DestroyWindow"),
+        5u8 => .Some("DestroySubwindows"),
+        6u8 => .Some("ChangeSaveSet"),
+        7u8 => .Some("ReparentWindow"),
+        8u8 => .Some("MapWindow"),
+        9u8 => .Some("MapSubwindows"),
+        10u8 => .Some("UnmapWindow"),
+        11u8 => .Some("UnmapSubwindows"),
+        12u8 => .Some("ConfigureWindow"),
+        13u8 => .Some("CirculateWindow"),
+        14u8 => .Some("GetGeometry"),
+        15u8 => .Some("QueryTree"),
+        16u8 => .Some("InternAtom"),
+        17u8 => .Some("GetAtomName"),
+        18u8 => .Some("ChangeProperty"),
+        19u8 => .Some("DeleteProperty"),
+        20u8 => .Some("GetProperty"),
+        21u8 => .Some("ListProperties"),
+        22u8 => .Some("SetSelectionOwner"),
+        23u8 => .Some("GetSelectionOwner"),
+        24u8 => .Some("ConvertSelection"),
+        25u8 => .Some("SendEvent"),
+        26u8 => .Some("GrabPointer"),
+        27u8 => .Some("UngrabPointer"),
+        28u8 => .Some("GrabButton"),
+        29u8 => .Some("UngrabButton"),
+        30u8 => .Some("ChangeActivePointerGrab"),
+        31u8 => .Some("GrabKeyboard"),
+        32u8 => .Some("UngrabKeyboard"),
+        33u8 => .Some("GrabKey"),
+        34u8 => .Some("UngrabKey"),
+        35u8 => .Some("AllowEvents"),
+        36u8 => .Some("GrabServer"),
+        37u8 => .Some("UngrabServer"),
+        38u8 => .Some("QueryPointer"),
+        39u8 => .Some("GetMotionEvents"),
+        40u8 => .Some("TranslateCoordinates"),
+        41u8 => .Some("WarpPointer"),
+        42u8 => .Some("SetInputFocus"),
+        43u8 => .Some("GetInputFocus"),
+        44u8 => .Some("QueryKeymap"),
+        45u8 => .Some("OpenFont"),
+        46u8 => .Some("CloseFont"),
+        47u8 => .Some("QueryFont"),
+        48u8 => .Some("QueryTextExtents"),
+        49u8 => .Some("ListFonts"),
+        50u8 => .Some("ListFontsWithInfo"),
+        51u8 => .Some("SetFontPath"),
+        52u8 => .Some("GetFontPath"),
+        53u8 => .Some("CreatePixmap"),
+        54u8 => .Some("FreePixmap"),
+        55u8 => .Some("CreateGC"),
+        56u8 => .Some("ChangeGC"),
+        57u8 => .Some("CopyGC"),
+        58u8 => .Some("SetDashes"),
+        59u8 => .Some("SetClipRectangles"),
+        60u8 => .Some("FreeGC"),
+        61u8 => .Some("ClearArea"),
+        62u8 => .Some("CopyArea"),
+        63u8 => .Some("CopyPlane"),
+        64u8 => .Some("PolyPoint"),
+        65u8 => .Some("PolyLine"),
+        66u8 => .Some("PolySegment"),
+        67u8 => .Some("PolyRectangle"),
+        68u8 => .Some("PolyArc"),
+        69u8 => .Some("FillPoly"),
+        70u8 => .Some("PolyFillRectangle"),
+        71u8 => .Some("PolyFillArc"),
+        72u8 => .Some("PutImage"),
+        73u8 => .Some("GetImage"),
+        74u8 => .Some("PolyText8"),
+        75u8 => .Some("PolyText16"),
+        76u8 => .Some("ImageText8"),
+        77u8 => .Some("ImageText16"),
+        78u8 => .Some("CreateColormap"),
+        79u8 => .Some("FreeColormap"),
+        80u8 => .Some("CopyColormapAndFree"),
+        81u8 => .Some("InstallColormap"),
+        82u8 => .Some("UninstallColormap"),
+        83u8 => .Some("ListInstalledColormaps"),
+        84u8 => .Some("AllocColor"),
+        85u8 => .Some("AllocNamedColor"),
+        86u8 => .Some("AllocColorCells"),
+        87u8 => .Some("AllocColorPlanes"),
+        88u8 => .Some("FreeColors"),
+        89u8 => .Some("StoreColors"),
+        90u8 => .Some("StoreNamedColor"),
+        91u8 => .Some("QueryColors"),
+        92u8 => .Some("LookupColor"),
+        93u8 => .Some("CreateCursor"),
+        94u8 => .Some("CreateGlyphCursor"),
+        95u8 => .Some("FreeCursor"),
+        96u8 => .Some("RecolorCursor"),
+        97u8 => .Some("QueryBestSize"),
+        98u8 => .Some("QueryExtension"),
+        99u8 => .Some("ListExtensions"),
+        100u8 => .Some("ChangeKeyboardMapping"),
+        101u8 => .Some("GetKeyboardMapping"),
+        102u8 => .Some("ChangeKeyboardControl"),
+        103u8 => .Some("GetKeyboardControl"),
+        104u8 => .Some("Bell"),
+        105u8 => .Some("ChangePointerControl"),
+        106u8 => .Some("GetPointerControl"),
+        107u8 => .Some("SetScreenSaver"),
+        108u8 => .Some("GetScreenSaver"),
+        109u8 => .Some("ChangeHosts"),
+        110u8 => .Some("ListHosts"),
+        111u8 => .Some("SetAccessControl"),
+        112u8 => .Some("SetCloseDownMode"),
+        113u8 => .Some("KillClient"),
+        114u8 => .Some("RotateProperties"),
+        115u8 => .Some("ForceScreenSaver"),
+        116u8 => .Some("SetPointerMapping"),
+        117u8 => .Some("GetPointerMapping"),
+        118u8 => .Some("SetModifierMapping"),
+        119u8 => .Some("GetModifierMapping"),
+        127u8 => .Some("NoOperation"),
+        _ => .None,
+    }
+}

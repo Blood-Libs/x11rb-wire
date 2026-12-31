@@ -1,0 +1,15 @@
+/// Pure Blood zero-allocation X11 Core Wire Protocol (X Window System v11) codec:
+/// connection handshake (`SetupRequest`, `SetupResponse`, `Setup`, `SetupFailed`,
+/// `SetupAuthenticate`, `Format`, `Screen`, `Depth`, `VisualType`), all 33 core 32-byte
+/// events (`2..=34` + `0x80` `send_event`) plus variable-length `GeGenericEvent` (`35`),
+/// X11 errors (`0`), core replies (`1`), core request views & parsers, canonical 4-byte
+/// aligned writers (`X11Writer` and zero-alloc `SliceX11Writer`), and `.Xauthority`
+/// (`xauth`) parsing.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "x11rb_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

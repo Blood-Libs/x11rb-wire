@@ -1,0 +1,210 @@
+/// Zero-allocation `.Xauthority` (`xauth`) entry parser, streaming iterator,
+/// lookup helper (`find_auth_entry`), and canonical serializer.
+///
+/// `.Xauthority` files store records sequentially in big-endian byte order:
+/// - `family: u16` (BE)
+/// - `address_len: u16` (BE) + `address[address_len]`
+/// - `number_len: u16` (BE) + `number[number_len]`
+/// - `name_len: u16` (BE) + `name[name_len]`
+/// - `data_len: u16` (BE) + `data[data_len]`
+namespace x11rb_wire
+
+/// Standard `.Xauthority` address family codes (`u16`).
+pub const AUTH_FAMILY_INTERNET: u16 = 0u16
+pub const AUTH_FAMILY_DEC_NET: u16 = 1u16
+pub const AUTH_FAMILY_CHAOS: u16 = 2u16
+pub const AUTH_FAMILY_SERVER_INTERPRETED: u16 = 5u16
+pub const AUTH_FAMILY_INTERNET6: u16 = 6u16
+pub const AUTH_FAMILY_LOCAL_HOST: u16 = 252u16
+pub const AUTH_FAMILY_KRB5_PRINCIPAL: u16 = 253u16
+pub const AUTH_FAMILY_NETNAME: u16 = 254u16
+pub const AUTH_FAMILY_LOCAL: u16 = 256u16
+pub const AUTH_FAMILY_WILD: u16 = 65535u16
+
+/// Zero-allocation parsed view of one `.Xauthority` record.
+@derive(Copy)
+pub struct AuthEntryView {
+    /// Protocol family code (see `AUTH_FAMILY_*`).
+    pub family: u16
+    /// Peer address bytes in family-specific format (e.g. hostname for `LOCAL`, 4B IPv4 for `INTERNET`).
+    pub address: [u8]
+    /// ASCII display number bytes (e.g. `"0"`, `"1"`, or empty wildcard).
+    pub number: [u8]
+    /// Authorization protocol name (e.g. `"MIT-MAGIC-COOKIE-1"`).
+    pub name: [u8]
+    /// Authorization protocol data (e.g. 16-byte magic cookie).
+    pub data: [u8]
+    /// Total encoded wire length in bytes for this record.
+    pub wire_len: u64
+}
+
+/// Parse a single `.Xauthority` entry starting at `buf[0..]`.
+pub fn AuthEntryView.parse(buf: [u8]) -> AuthEntryView fails { WireError } {
+    if buf.len() < 2u64 {
+        fail .InvalidAuthEntry { offset: 0u64 }
+    }
+    let family: u16 = load_u16_be(buf, 0u64)
+    let pos: u64 = 2u64
+
+    if buf.len() - pos < 2u64 {
+        fail .InvalidAuthEntry { offset: pos }
+    }
+    let addr_len: u64 = load_u16_be(buf, pos).to_u64()
+    pos += 2u64
+    if buf.len() - pos < addr_len {
+        fail .InvalidAuthEntry { offset: pos }
+    }
+    let address: [u8] = buf[pos..pos + addr_len]
+    pos += addr_len
+
+    if buf.len() - pos < 2u64 {
+        fail .InvalidAuthEntry { offset: pos }
+    }
+    let num_len: u64 = load_u16_be(buf, pos).to_u64()
+    pos += 2u64
+    if buf.len() - pos < num_len {
+        fail .InvalidAuthEntry { offset: pos }
+    }
+    let number: [u8] = buf[pos..pos + num_len]
+    pos += num_len
+
+    if buf.len() - pos < 2u64 {
+        fail .InvalidAuthEntry { offset: pos }
+    }
+    let name_len: u64 = load_u16_be(buf, pos).to_u64()
+    pos += 2u64
+    if buf.len() - pos < name_len {
+        fail .InvalidAuthEntry { offset: pos }
+    }
+    let name: [u8] = buf[pos..pos + name_len]
+    pos += name_len
+
+    if buf.len() - pos < 2u64 {
+        fail .InvalidAuthEntry { offset: pos }
+    }
+    let data_len: u64 = load_u16_be(buf, pos).to_u64()
+    pos += 2u64
+    if buf.len() - pos < data_len {
+        fail .InvalidAuthEntry { offset: pos }
+    }
+    let data: [u8] = buf[pos..pos + data_len]
+    pos += data_len
+
+    AuthEntryView {
+        family,
+        address,
+        number,
+        name,
+        data,
+        wire_len: pos,
+    }
+}
+
+/// Zero-allocation streaming iterator over all entries in a raw `.Xauthority` byte slice.
+@derive(Copy)
+pub struct AuthEntryIter {
+    priv data: [u8]
+    priv pos: u64
+}
+
+/// Create a zero-allocation `AuthEntryIter` over an `.Xauthority` buffer.
+@inline(always)
+pub fn AuthEntryIter.new(data: [u8]) -> AuthEntryIter {
+    AuthEntryIter { data, pos: 0u64 }
+}
+
+/// Current byte offset inside the `.Xauthority` stream.
+@inline(always)
+pub fn AuthEntryIter.offset(it: AuthEntryIter) -> u64 {
+    it.pos
+}
+
+/// Yield the next `AuthEntryView`, `.None` at EOF, or fail with `WireError.InvalidAuthEntry` on truncation.
+pub fn AuthEntryIter.next(mut it: AuthEntryIter) -> Option<AuthEntryView> fails { WireError } {
+    if it.pos >= it.data.len() {
+        return .None
+    }
+    let entry: AuthEntryView = AuthEntryView.parse(it.data[it.pos..it.data.len()])?
+    it.pos += entry.wire_len
+    .Some(entry)
+}
+
+/// Check whether an `AuthEntryView` matches `(family, address, display_number, proto_name)`
+/// using the standard `libXau` / `x11rb-protocol` wildcard rules:
+/// - `AUTH_FAMILY_WILD` on either side matches any family/address.
+/// - An empty `entry.number` matches any display number.
+/// - An empty `proto_name` matches any authorization protocol name.
+@inline(always)
+pub fn AuthEntryView.matches(
+    entry: AuthEntryView,
+    family: u16,
+    address: [u8],
+    display_number: [u8],
+    proto_name: [u8],
+) -> bool {
+    let addr_ok: bool = if family == AUTH_FAMILY_WILD || entry.family == AUTH_FAMILY_WILD {
+        true
+    } else if family != entry.family {
+        false
+    } else {
+        slice_eq(entry.address, address)
+    }
+    if !addr_ok {
+        return false
+    }
+    let num_ok: bool = entry.number.len() == 0u64 || slice_eq(entry.number, display_number)
+    if !num_ok {
+        return false
+    }
+    proto_name.len() == 0u64 || slice_eq(entry.name, proto_name)
+}
+
+/// Find the first matching `.Xauthority` entry in `buf` (0 heap allocations).
+pub fn find_auth_entry(
+    buf: [u8],
+    family: u16,
+    address: [u8],
+    display_number: [u8],
+    proto_name: [u8],
+) -> Option<AuthEntryView> fails { WireError } {
+    let pos: u64 = 0u64
+    let n: u64 = buf.len()
+    while pos < n {
+        let entry: AuthEntryView = AuthEntryView.parse(buf[pos..n])?
+        if entry.matches(family, address, display_number, proto_name) {
+            return .Some(entry)
+        }
+        pos += entry.wire_len
+    }
+    .None
+}
+
+/// Append a single `.Xauthority` entry in canonical big-endian wire format to `std.bytes.Bytes`.
+pub fn write_auth_entry(
+    mut b: std.bytes.Bytes,
+    family: u16,
+    address: [u8],
+    number: [u8],
+    name: [u8],
+    data: [u8],
+) -> u64 fails { WireError } {
+    if address.len() > 65535u64
+        || number.len() > 65535u64
+        || name.len() > 65535u64
+        || data.len() > 65535u64
+    {
+        fail .RequestTooLarge {
+            byte_len: address.len() + number.len() + name.len() + data.len(),
+        }
+    }
+    b.push_u16_be(family)
+    b.push_u16_be(address.len().to_u16())
+    b.push_bytes(address)
+    b.push_u16_be(number.len().to_u16())
+    b.push_bytes(number)
+    b.push_u16_be(name.len().to_u16())
+    b.push_bytes(name)
+    b.push_u16_be(data.len().to_u16())
+    b.push_bytes(data)
+    10u64 + address.len() + number.len() + name.len() + data.len()
+}

@@ -1,0 +1,577 @@
+/// Zero-allocation X11 Core Request Header & Request Views (`RequestHeaderView`,
+/// `Rectangle`, `RectangleIter`, and all 16 core typed request views plus
+/// `GenericRequestView` / `RequestView`).
+///
+/// Supports standard 4-byte headers as well as BigRequests (`length == 0` + 4-byte
+/// extended length word) with zero heap allocations.
+namespace x11rb_wire
+
+/// X11 `Rectangle` primitive (8 bytes on the wire: `x: i16`, `y: i16`, `width: u16`, `height: u16`).
+@derive(Copy, Eq, Show)
+pub struct Rectangle {
+    pub x: i16
+    pub y: i16
+    pub width: u16
+    pub height: u16
+}
+
+/// Fixed wire length of one `Rectangle`.
+pub const RECTANGLE_WIRE_LEN: u64 = 8u64
+
+/// Zero-allocation iterator over packed 8-byte `Rectangle` entries.
+@derive(Copy)
+pub struct RectangleIter {
+    priv data: [u8]
+    priv pos: u64
+    priv order: ByteOrder
+}
+
+/// Create a `RectangleIter` over `data`.
+@inline(always)
+pub fn RectangleIter.new(data: [u8], order: ByteOrder) -> RectangleIter {
+    RectangleIter { data, pos: 0u64, order }
+}
+
+/// Number of `Rectangle` items remaining.
+@inline(always)
+pub fn RectangleIter.remaining(it: RectangleIter) -> u64 {
+    (it.data.len() - it.pos) / RECTANGLE_WIRE_LEN
+}
+
+/// Yield the next `Rectangle`, or `.None` when exhausted.
+@inline(always)
+pub fn RectangleIter.next(mut it: RectangleIter) -> Option<Rectangle> {
+    if it.data.len() - it.pos < RECTANGLE_WIRE_LEN {
+        return .None
+    }
+    let p: u64 = it.pos
+    let o: ByteOrder = it.order
+    let r: Rectangle = Rectangle {
+        x: load_i16(it.data, p, o),
+        y: load_i16(it.data, p + 2u64, o),
+        width: load_u16(it.data, p + 4u64, o),
+        height: load_u16(it.data, p + 6u64, o),
+    }
+    it.pos = p + RECTANGLE_WIRE_LEN
+    .Some(r)
+}
+
+// ---------------------------------------------------------------------------
+// RequestHeaderView (Standard & BigRequests)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation parsed X11 Request header (4 bytes, or 8 bytes for BigRequests).
+@derive(Copy, Eq, Show)
+pub struct RequestHeaderView {
+    pub major_opcode: u8
+    pub minor_opcode: u8
+    /// Remaining request length in 4-byte units (excluding this header), matching `x11rb-protocol`.
+    pub remaining_length_words: u32
+    /// Total request wire length in bytes (including header and padding).
+    pub total_wire_len: u64
+    /// Header length in bytes (`4`, or `8` if BigRequests extended length was used).
+    pub header_len: u64
+    pub is_big_request: bool
+}
+
+/// Parse an X11 request header from `buf` (optionally permitting BigRequests `length == 0`).
+pub fn RequestHeaderView.parse(
+    buf: [u8],
+    order: ByteOrder,
+    big_requests: bool,
+) -> RequestHeaderView fails { WireError } {
+    require_len(buf, 4u64)?
+    let major: u8 = buf[0u64]
+    let minor: u8 = buf[1u64]
+    let len16: u16 = load_u16(buf, 2u64, order)
+    if len16 == 0u16 {
+        if !big_requests {
+            fail .InvalidRequestHeader { major_opcode: major, length: 0u16 }
+        }
+        require_len(buf, 8u64)?
+        let big_len: u32 = load_u32(buf, 4u64, order)
+        if big_len < 2u32 {
+            fail .InvalidBigRequestLength { length: big_len }
+        }
+        let total_bytes: u64 = checked_mul_u64(big_len.to_u64(), 4u64)?
+        require_len(buf, total_bytes)?
+        RequestHeaderView {
+            major_opcode: major,
+            minor_opcode: minor,
+            remaining_length_words: big_len - 2u32,
+            total_wire_len: total_bytes,
+            header_len: 8u64,
+            is_big_request: true,
+        }
+    } else {
+        let total_bytes: u64 = len16.to_u64() * 4u64
+        require_len(buf, total_bytes)?
+        RequestHeaderView {
+            major_opcode: major,
+            minor_opcode: minor,
+            remaining_length_words: (len16 - 1u16).to_u32(),
+            total_wire_len: total_bytes,
+            header_len: 4u64,
+            is_big_request: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core Request Views (`@derive(Copy)`, Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// `CreateWindow` (opcode `1`) request view.
+@derive(Copy)
+pub struct CreateWindowRequestView {
+    pub depth: u8
+    pub wid: u32
+    pub parent: u32
+    pub x: i16
+    pub y: i16
+    pub width: u16
+    pub height: u16
+    pub border_width: u16
+    pub class: u16
+    pub visual: u32
+    pub value_mask: u32
+    pub values_bytes: [u8]
+    pub byte_order: ByteOrder
+    pub wire_len: u64
+}
+
+/// Zero-allocation iterator over the 32-bit attribute values in `CreateWindowRequestView`.
+@inline(always)
+pub fn CreateWindowRequestView.values(r: CreateWindowRequestView) -> U32Iter {
+    U32Iter.new(r.values_bytes, r.byte_order)
+}
+
+/// `ChangeWindowAttributes` (opcode `2`) request view.
+@derive(Copy)
+pub struct ChangeWindowAttributesRequestView {
+    pub window: u32
+    pub value_mask: u32
+    pub values_bytes: [u8]
+    pub byte_order: ByteOrder
+    pub wire_len: u64
+}
+
+/// Zero-allocation iterator over the 32-bit attribute values in `ChangeWindowAttributesRequestView`.
+@inline(always)
+pub fn ChangeWindowAttributesRequestView.values(r: ChangeWindowAttributesRequestView) -> U32Iter {
+    U32Iter.new(r.values_bytes, r.byte_order)
+}
+
+/// `MapWindow` (opcode `8`) request view.
+@derive(Copy, Eq, Show)
+pub struct MapWindowRequestView {
+    pub window: u32
+    pub wire_len: u64
+}
+
+/// `UnmapWindow` (opcode `10`) request view.
+@derive(Copy, Eq, Show)
+pub struct UnmapWindowRequestView {
+    pub window: u32
+    pub wire_len: u64
+}
+
+/// `ConfigureWindow` (opcode `12`) request view.
+@derive(Copy)
+pub struct ConfigureWindowRequestView {
+    pub window: u32
+    pub value_mask: u16
+    pub values_bytes: [u8]
+    pub byte_order: ByteOrder
+    pub wire_len: u64
+}
+
+/// Zero-allocation iterator over the 32-bit configure values in `ConfigureWindowRequestView`.
+@inline(always)
+pub fn ConfigureWindowRequestView.values(r: ConfigureWindowRequestView) -> U32Iter {
+    U32Iter.new(r.values_bytes, r.byte_order)
+}
+
+/// `GetGeometry` (opcode `14`) request view.
+@derive(Copy, Eq, Show)
+pub struct GetGeometryRequestView {
+    pub drawable: u32
+    pub wire_len: u64
+}
+
+/// `QueryTree` (opcode `15`) request view.
+@derive(Copy, Eq, Show)
+pub struct QueryTreeRequestView {
+    pub window: u32
+    pub wire_len: u64
+}
+
+/// `InternAtom` (opcode `16`) request view.
+@derive(Copy)
+pub struct InternAtomRequestView {
+    pub only_if_exists: bool
+    pub name: [u8]
+    pub wire_len: u64
+}
+
+/// `ChangeProperty` (opcode `18`) request view.
+@derive(Copy)
+pub struct ChangePropertyRequestView {
+    pub mode: u8
+    pub window: u32
+    pub property: u32
+    pub type_atom: u32
+    pub format: u8
+    pub data_len: u32
+    pub data: [u8]
+    pub byte_order: ByteOrder
+    pub wire_len: u64
+}
+
+/// `GetProperty` (opcode `20`) request view.
+@derive(Copy, Eq, Show)
+pub struct GetPropertyRequestView {
+    pub delete: bool
+    pub window: u32
+    pub property: u32
+    pub type_atom: u32
+    pub long_offset: u32
+    pub long_length: u32
+    pub wire_len: u64
+}
+
+/// `SendEvent` (opcode `25`) request view.
+@derive(Copy)
+pub struct SendEventRequestView {
+    pub propagate: bool
+    pub destination: u32
+    pub event_mask: u32
+    pub event: [u8]
+    pub wire_len: u64
+}
+
+/// `CreateGC` (opcode `55`) request view.
+@derive(Copy)
+pub struct CreateGcRequestView {
+    pub cid: u32
+    pub drawable: u32
+    pub value_mask: u32
+    pub values_bytes: [u8]
+    pub byte_order: ByteOrder
+    pub wire_len: u64
+}
+
+/// Zero-allocation iterator over the 32-bit GC values in `CreateGcRequestView`.
+@inline(always)
+pub fn CreateGcRequestView.values(r: CreateGcRequestView) -> U32Iter {
+    U32Iter.new(r.values_bytes, r.byte_order)
+}
+
+/// `FreeGC` (opcode `60`) request view.
+@derive(Copy, Eq, Show)
+pub struct FreeGcRequestView {
+    pub gc: u32
+    pub wire_len: u64
+}
+
+/// `PolyFillRectangle` (opcode `70`) request view.
+@derive(Copy)
+pub struct PolyFillRectangleRequestView {
+    pub drawable: u32
+    pub gc: u32
+    pub rectangles_bytes: [u8]
+    pub byte_order: ByteOrder
+    pub wire_len: u64
+}
+
+/// Zero-allocation iterator over `Rectangle` entries in `PolyFillRectangleRequestView`.
+@inline(always)
+pub fn PolyFillRectangleRequestView.rectangles(r: PolyFillRectangleRequestView) -> RectangleIter {
+    RectangleIter.new(r.rectangles_bytes, r.byte_order)
+}
+
+/// `PutImage` (opcode `72`) request view.
+@derive(Copy)
+pub struct PutImageRequestView {
+    pub format: u8
+    pub drawable: u32
+    pub gc: u32
+    pub width: u16
+    pub height: u16
+    pub dst_x: i16
+    pub dst_y: i16
+    pub left_pad: u8
+    pub depth: u8
+    pub data: [u8]
+    pub wire_len: u64
+}
+
+/// `QueryExtension` (opcode `98`) request view.
+@derive(Copy)
+pub struct QueryExtensionRequestView {
+    pub name: [u8]
+    pub wire_len: u64
+}
+
+/// Fallback generic/extension request view for any other opcode.
+@derive(Copy)
+pub struct GenericRequestView {
+    pub header: RequestHeaderView
+    pub payload: [u8]
+}
+
+/// Unified zero-allocation parsed X11 Request view.
+@derive(Copy)
+pub enum RequestView {
+    CreateWindow(CreateWindowRequestView)
+    ChangeWindowAttributes(ChangeWindowAttributesRequestView)
+    MapWindow(MapWindowRequestView)
+    UnmapWindow(UnmapWindowRequestView)
+    ConfigureWindow(ConfigureWindowRequestView)
+    GetGeometry(GetGeometryRequestView)
+    QueryTree(QueryTreeRequestView)
+    InternAtom(InternAtomRequestView)
+    ChangeProperty(ChangePropertyRequestView)
+    GetProperty(GetPropertyRequestView)
+    SendEvent(SendEventRequestView)
+    CreateGc(CreateGcRequestView)
+    FreeGc(FreeGcRequestView)
+    PolyFillRectangle(PolyFillRectangleRequestView)
+    PutImage(PutImageRequestView)
+    QueryExtension(QueryExtensionRequestView)
+    Generic(GenericRequestView)
+}
+
+/// Return total wire length in bytes of a parsed `RequestView`.
+pub fn RequestView.wire_len(req: RequestView) -> u64 {
+    match req {
+        .CreateWindow(r) => r.wire_len,
+        .ChangeWindowAttributes(r) => r.wire_len,
+        .MapWindow(r) => r.wire_len,
+        .UnmapWindow(r) => r.wire_len,
+        .ConfigureWindow(r) => r.wire_len,
+        .GetGeometry(r) => r.wire_len,
+        .QueryTree(r) => r.wire_len,
+        .InternAtom(r) => r.wire_len,
+        .ChangeProperty(r) => r.wire_len,
+        .GetProperty(r) => r.wire_len,
+        .SendEvent(r) => r.wire_len,
+        .CreateGc(r) => r.wire_len,
+        .FreeGc(r) => r.wire_len,
+        .PolyFillRectangle(r) => r.wire_len,
+        .PutImage(r) => r.wire_len,
+        .QueryExtension(r) => r.wire_len,
+        .Generic(r) => r.header.total_wire_len,
+    }
+}
+
+/// Parse an X11 wire request from `buf` (zero heap allocations).
+pub fn RequestView.parse(
+    buf: [u8],
+    order: ByteOrder,
+    big_requests: bool,
+) -> RequestView fails { WireError } {
+    let hdr: RequestHeaderView = RequestHeaderView.parse(buf, order, big_requests)?
+    let body: [u8] = buf[hdr.header_len..hdr.total_wire_len]
+    let total: u64 = hdr.total_wire_len
+
+    match hdr.major_opcode {
+        1u8 => {
+            require_len(body, 28u64)?
+            let mask: u32 = load_u32(body, 24u64, order)
+            let count: u64 = popcount_u32(mask & CW_ALL_MASK)
+            let vbytes: u64 = count * 4u64
+            require_len(body, 28u64 + vbytes)?
+            .CreateWindow(CreateWindowRequestView {
+                depth: hdr.minor_opcode,
+                wid: load_u32(body, 0u64, order),
+                parent: load_u32(body, 4u64, order),
+                x: load_i16(body, 8u64, order),
+                y: load_i16(body, 10u64, order),
+                width: load_u16(body, 12u64, order),
+                height: load_u16(body, 14u64, order),
+                border_width: load_u16(body, 16u64, order),
+                class: load_u16(body, 18u64, order),
+                visual: load_u32(body, 20u64, order),
+                value_mask: mask,
+                values_bytes: body[28u64..28u64 + vbytes],
+                byte_order: order,
+                wire_len: total,
+            })
+        },
+        2u8 => {
+            require_len(body, 8u64)?
+            let mask: u32 = load_u32(body, 4u64, order)
+            let count: u64 = popcount_u32(mask & CW_ALL_MASK)
+            let vbytes: u64 = count * 4u64
+            require_len(body, 8u64 + vbytes)?
+            .ChangeWindowAttributes(ChangeWindowAttributesRequestView {
+                window: load_u32(body, 0u64, order),
+                value_mask: mask,
+                values_bytes: body[8u64..8u64 + vbytes],
+                byte_order: order,
+                wire_len: total,
+            })
+        },
+        8u8 => {
+            require_len(body, 4u64)?
+            .MapWindow(MapWindowRequestView {
+                window: load_u32(body, 0u64, order),
+                wire_len: total,
+            })
+        },
+        10u8 => {
+            require_len(body, 4u64)?
+            .UnmapWindow(UnmapWindowRequestView {
+                window: load_u32(body, 0u64, order),
+                wire_len: total,
+            })
+        },
+        12u8 => {
+            require_len(body, 8u64)?
+            let mask: u16 = load_u16(body, 4u64, order)
+            let count: u64 = popcount_u32((mask & CONFIG_WINDOW_ALL_MASK).to_u32())
+            let vbytes: u64 = count * 4u64
+            require_len(body, 8u64 + vbytes)?
+            .ConfigureWindow(ConfigureWindowRequestView {
+                window: load_u32(body, 0u64, order),
+                value_mask: mask,
+                values_bytes: body[8u64..8u64 + vbytes],
+                byte_order: order,
+                wire_len: total,
+            })
+        },
+        14u8 => {
+            require_len(body, 4u64)?
+            .GetGeometry(GetGeometryRequestView {
+                drawable: load_u32(body, 0u64, order),
+                wire_len: total,
+            })
+        },
+        15u8 => {
+            require_len(body, 4u64)?
+            .QueryTree(QueryTreeRequestView {
+                window: load_u32(body, 0u64, order),
+                wire_len: total,
+            })
+        },
+        16u8 => {
+            require_len(body, 4u64)?
+            let nlen: u64 = load_u16(body, 0u64, order).to_u64()
+            require_len(body, checked_add_u64(4u64, nlen)?)?
+            .InternAtom(InternAtomRequestView {
+                only_if_exists: hdr.minor_opcode != 0u8,
+                name: body[4u64..4u64 + nlen],
+                wire_len: total,
+            })
+        },
+        18u8 => {
+            require_len(body, 20u64)?
+            let format: u8 = body[12u64]
+            if format != 8u8 && format != 16u8 && format != 32u8 {
+                fail .InvalidPropertyFormat { format }
+            }
+            let data_len: u32 = load_u32(body, 16u64, order)
+            let byte_len: u64 = checked_mul_u64(data_len.to_u64(), (format / 8u8).to_u64())?
+            require_len(body, checked_add_u64(20u64, byte_len)?)?
+            .ChangeProperty(ChangePropertyRequestView {
+                mode: hdr.minor_opcode,
+                window: load_u32(body, 0u64, order),
+                property: load_u32(body, 4u64, order),
+                type_atom: load_u32(body, 8u64, order),
+                format,
+                data_len,
+                data: body[20u64..20u64 + byte_len],
+                byte_order: order,
+                wire_len: total,
+            })
+        },
+        20u8 => {
+            require_len(body, 20u64)?
+            .GetProperty(GetPropertyRequestView {
+                delete: hdr.minor_opcode != 0u8,
+                window: load_u32(body, 0u64, order),
+                property: load_u32(body, 4u64, order),
+                type_atom: load_u32(body, 8u64, order),
+                long_offset: load_u32(body, 12u64, order),
+                long_length: load_u32(body, 16u64, order),
+                wire_len: total,
+            })
+        },
+        25u8 => {
+            require_len(body, 40u64)?
+            .SendEvent(SendEventRequestView {
+                propagate: hdr.minor_opcode != 0u8,
+                destination: load_u32(body, 0u64, order),
+                event_mask: load_u32(body, 4u64, order),
+                event: body[8u64..40u64],
+                wire_len: total,
+            })
+        },
+        55u8 => {
+            require_len(body, 12u64)?
+            let mask: u32 = load_u32(body, 8u64, order)
+            let count: u64 = popcount_u32(mask & GC_ALL_MASK)
+            let vbytes: u64 = count * 4u64
+            require_len(body, 12u64 + vbytes)?
+            .CreateGc(CreateGcRequestView {
+                cid: load_u32(body, 0u64, order),
+                drawable: load_u32(body, 4u64, order),
+                value_mask: mask,
+                values_bytes: body[12u64..12u64 + vbytes],
+                byte_order: order,
+                wire_len: total,
+            })
+        },
+        60u8 => {
+            require_len(body, 4u64)?
+            .FreeGc(FreeGcRequestView {
+                gc: load_u32(body, 0u64, order),
+                wire_len: total,
+            })
+        },
+        70u8 => {
+            require_len(body, 8u64)?
+            let rlen: u64 = body.len() - 8u64
+            if (rlen & 7u64) != 0u64 {
+                fail .InvalidAlignment { expected: 8u64, actual: rlen }
+            }
+            .PolyFillRectangle(PolyFillRectangleRequestView {
+                drawable: load_u32(body, 0u64, order),
+                gc: load_u32(body, 4u64, order),
+                rectangles_bytes: body[8u64..body.len()],
+                byte_order: order,
+                wire_len: total,
+            })
+        },
+        72u8 => {
+            require_len(body, 20u64)?
+            .PutImage(PutImageRequestView {
+                format: hdr.minor_opcode,
+                drawable: load_u32(body, 0u64, order),
+                gc: load_u32(body, 4u64, order),
+                width: load_u16(body, 8u64, order),
+                height: load_u16(body, 10u64, order),
+                dst_x: load_i16(body, 12u64, order),
+                dst_y: load_i16(body, 14u64, order),
+                left_pad: body[16u64],
+                depth: body[17u64],
+                data: body[20u64..body.len()],
+                wire_len: total,
+            })
+        },
+        98u8 => {
+            require_len(body, 4u64)?
+            let nlen: u64 = load_u16(body, 0u64, order).to_u64()
+            require_len(body, checked_add_u64(4u64, nlen)?)?
+            .QueryExtension(QueryExtensionRequestView {
+                name: body[4u64..4u64 + nlen],
+                wire_len: total,
+            })
+        },
+        _ => .Generic(GenericRequestView {
+            header: hdr,
+            payload: body,
+        }),
+    }
+}

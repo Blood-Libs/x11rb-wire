@@ -1,0 +1,499 @@
+/// Zero-allocation X11 Core Reply parsers (`response_type == 1`, `32 + 4 * length` bytes):
+/// `ReplyHeaderView`, `GetWindowAttributesReply`, `GetGeometryReply`, `QueryTreeReply`,
+/// `GetPropertyReply`, `InternAtomReply`, `GetAtomNameReply`, `QueryPointerReply`,
+/// `ListExtensionsReply`, `QueryExtensionReply`, and `GetKeyboardMappingReply`.
+///
+/// Variable-length fields borrow directly from the wire slice via `@derive(Copy)` views
+/// and iterators (`U32Iter`, `U16Iter`, `Str8Iter`) with 0 heap allocations.
+namespace x11rb_wire
+
+// ---------------------------------------------------------------------------
+// Generic Reply Header (`response_type == 1`, `32 + 4 * length` bytes)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation parsed view of any X11 Reply header and its trailing payload.
+@derive(Copy)
+pub struct ReplyHeaderView {
+    /// Reply-specific byte at offset `1` (e.g. `depth`, `format`, `same_screen`, `names_len`).
+    pub detail: u8
+    /// Sequence number of the matching request.
+    pub sequence: u16
+    /// Additional reply length in 4-byte units beyond the initial 32 bytes.
+    pub length_words: u32
+    /// Fixed 24-byte body region (`buf[8..32]`).
+    pub fixed_body: [u8]
+    /// Variable trailing payload (`buf[32..32 + 4 * length_words]`).
+    pub extra_data: [u8]
+    /// Total wire length in bytes (`32 + 4 * length_words`).
+    pub wire_len: u64
+}
+
+/// Validate the common 32-byte reply header (`response_type == 1`) and return `ReplyHeaderView`.
+pub fn ReplyHeaderView.parse(buf: [u8], order: ByteOrder) -> ReplyHeaderView fails { WireError } {
+    require_len(buf, MIN_PACKET_LEN)?
+    let rt: u8 = buf[0u64]
+    if rt != RESPONSE_REPLY {
+        fail .InvalidResponseType { expected: RESPONSE_REPLY, found: rt }
+    }
+    let detail: u8 = buf[1u64]
+    let sequence: u16 = load_u16(buf, 2u64, order)
+    let length_words: u32 = load_u32(buf, 4u64, order)
+    let extra_bytes: u64 = checked_mul_u64(length_words.to_u64(), 4u64)?
+    let total: u64 = checked_add_u64(MIN_PACKET_LEN, extra_bytes)?
+    if buf.len() < total {
+        fail .InvalidReplyLength { declared_bytes: total, available: buf.len() }
+    }
+    ReplyHeaderView {
+        detail,
+        sequence,
+        length_words,
+        fixed_body: buf[8u64..MIN_PACKET_LEN],
+        extra_data: buf[MIN_PACKET_LEN..total],
+        wire_len: total,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// STR8 Zero-Alloc Iterator (used by ListExtensionsReply)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over X11 `STR` (`len: u8`, `name: [u8; len]`) entries.
+@derive(Copy)
+pub struct Str8Iter {
+    priv data: [u8]
+    priv pos: u64
+    priv remaining_count: u64
+}
+
+/// Number of `STR` entries remaining in this iterator.
+@inline(always)
+pub fn Str8Iter.remaining(it: Str8Iter) -> u64 {
+    it.remaining_count
+}
+
+/// Yield the next `STR` name slice, or `.None` when exhausted.
+@inline(always)
+pub fn Str8Iter.next(mut it: Str8Iter) -> Option<[u8]> {
+    if it.remaining_count == 0u64 || it.pos >= it.data.len() {
+        return .None
+    }
+    let n: u64 = it.data[it.pos].to_u64()
+    let start: u64 = it.pos + 1u64
+    if it.data.len() - start < n {
+        return .None
+    }
+    let end: u64 = start + n
+    it.pos = end
+    it.remaining_count -= 1u64
+    .Some(it.data[start..end])
+}
+
+// ---------------------------------------------------------------------------
+// Core X11 Reply Views
+// ---------------------------------------------------------------------------
+
+/// `GetWindowAttributes` reply (`44` bytes minimum, `length_words >= 3`).
+@derive(Copy, Eq, Show)
+pub struct GetWindowAttributesReply {
+    pub backing_store: u8
+    pub sequence: u16
+    pub length_words: u32
+    pub visual: u32
+    pub class: u16
+    pub bit_gravity: u8
+    pub win_gravity: u8
+    pub backing_planes: u32
+    pub backing_pixel: u32
+    pub save_under: bool
+    pub map_is_installed: bool
+    pub map_state: u8
+    pub override_redirect: bool
+    pub colormap: u32
+    pub all_event_masks: u32
+    pub your_event_mask: u32
+    pub do_not_propagate_mask: u16
+    pub wire_len: u64
+}
+
+/// Parse a `GetWindowAttributesReply` from `buf` (`>= 44` bytes).
+pub fn GetWindowAttributesReply.parse(
+    buf: [u8],
+    order: ByteOrder,
+) -> GetWindowAttributesReply fails { WireError } {
+    let hdr: ReplyHeaderView = ReplyHeaderView.parse(buf, order)?
+    if hdr.wire_len < 44u64 {
+        fail .InvalidReplyLength { declared_bytes: hdr.wire_len, available: buf.len() }
+    }
+    GetWindowAttributesReply {
+        backing_store: hdr.detail,
+        sequence: hdr.sequence,
+        length_words: hdr.length_words,
+        visual: load_u32(buf, 8u64, order),
+        class: load_u16(buf, 12u64, order),
+        bit_gravity: buf[14u64],
+        win_gravity: buf[15u64],
+        backing_planes: load_u32(buf, 16u64, order),
+        backing_pixel: load_u32(buf, 20u64, order),
+        save_under: buf[24u64] != 0u8,
+        map_is_installed: buf[25u64] != 0u8,
+        map_state: buf[26u64],
+        override_redirect: buf[27u64] != 0u8,
+        colormap: load_u32(buf, 28u64, order),
+        all_event_masks: load_u32(buf, 32u64, order),
+        your_event_mask: load_u32(buf, 36u64, order),
+        do_not_propagate_mask: load_u16(buf, 40u64, order),
+        wire_len: hdr.wire_len,
+    }
+}
+
+/// `GetGeometry` reply (`32` bytes).
+@derive(Copy, Eq, Show)
+pub struct GetGeometryReply {
+    pub depth: u8
+    pub sequence: u16
+    pub length_words: u32
+    pub root: u32
+    pub x: i16
+    pub y: i16
+    pub width: u16
+    pub height: u16
+    pub border_width: u16
+    pub wire_len: u64
+}
+
+/// Parse a `GetGeometryReply` from `buf`.
+pub fn GetGeometryReply.parse(buf: [u8], order: ByteOrder) -> GetGeometryReply fails { WireError } {
+    let hdr: ReplyHeaderView = ReplyHeaderView.parse(buf, order)?
+    GetGeometryReply {
+        depth: hdr.detail,
+        sequence: hdr.sequence,
+        length_words: hdr.length_words,
+        root: load_u32(buf, 8u64, order),
+        x: load_i16(buf, 12u64, order),
+        y: load_i16(buf, 14u64, order),
+        width: load_u16(buf, 16u64, order),
+        height: load_u16(buf, 18u64, order),
+        border_width: load_u16(buf, 20u64, order),
+        wire_len: hdr.wire_len,
+    }
+}
+
+/// Zero-allocation `QueryTree` reply with zero-copy `children()` `U32Iter`.
+@derive(Copy)
+pub struct QueryTreeReply {
+    pub sequence: u16
+    pub length_words: u32
+    pub root: u32
+    pub parent: u32
+    pub children_len: u16
+    pub children_bytes: [u8]
+    pub byte_order: ByteOrder
+    pub wire_len: u64
+}
+
+/// Parse a `QueryTreeReply` from `buf`.
+pub fn QueryTreeReply.parse(buf: [u8], order: ByteOrder) -> QueryTreeReply fails { WireError } {
+    let hdr: ReplyHeaderView = ReplyHeaderView.parse(buf, order)?
+    let root: u32 = load_u32(buf, 8u64, order)
+    let parent: u32 = load_u32(buf, 12u64, order)
+    let children_len: u16 = load_u16(buf, 16u64, order)
+    let need_extra: u64 = checked_mul_u64(children_len.to_u64(), 4u64)?
+    if hdr.extra_data.len() < need_extra {
+        fail .Truncated {
+            needed: checked_add_u64(MIN_PACKET_LEN, need_extra)?,
+            available: hdr.wire_len,
+        }
+    }
+    QueryTreeReply {
+        sequence: hdr.sequence,
+        length_words: hdr.length_words,
+        root,
+        parent,
+        children_len,
+        children_bytes: hdr.extra_data[0u64..need_extra],
+        byte_order: order,
+        wire_len: hdr.wire_len,
+    }
+}
+
+/// Zero-allocation iterator over child `Window` IDs (`u32`) in `QueryTreeReply`.
+@inline(always)
+pub fn QueryTreeReply.children(r: QueryTreeReply) -> U32Iter {
+    U32Iter.new(r.children_bytes, r.byte_order)
+}
+
+/// Zero-allocation `GetProperty` reply supporting `format` `0` (empty), `8`, `16`, and `32`.
+@derive(Copy)
+pub struct GetPropertyReply {
+    pub format: u8
+    pub sequence: u16
+    pub length_words: u32
+    pub type_atom: u32
+    pub bytes_after: u32
+    pub value_len: u32
+    pub value: [u8]
+    pub byte_order: ByteOrder
+    pub wire_len: u64
+}
+
+/// Parse a `GetPropertyReply` from `buf` (`format` must be `0`, `8`, `16`, or `32`).
+pub fn GetPropertyReply.parse(buf: [u8], order: ByteOrder) -> GetPropertyReply fails { WireError } {
+    let hdr: ReplyHeaderView = ReplyHeaderView.parse(buf, order)?
+    let format: u8 = hdr.detail
+    if format != 0u8 && format != 8u8 && format != 16u8 && format != 32u8 {
+        fail .InvalidPropertyFormat { format }
+    }
+    let type_atom: u32 = load_u32(buf, 8u64, order)
+    let bytes_after: u32 = load_u32(buf, 12u64, order)
+    let value_len: u32 = load_u32(buf, 16u64, order)
+    let elem_bytes: u64 = (format / 8u8).to_u64()
+    let data_bytes: u64 = checked_mul_u64(value_len.to_u64(), elem_bytes)?
+    if hdr.extra_data.len() < data_bytes {
+        fail .Truncated {
+            needed: checked_add_u64(MIN_PACKET_LEN, data_bytes)?,
+            available: hdr.wire_len,
+        }
+    }
+    GetPropertyReply {
+        format,
+        sequence: hdr.sequence,
+        length_words: hdr.length_words,
+        type_atom,
+        bytes_after,
+        value_len,
+        value: hdr.extra_data[0u64..data_bytes],
+        byte_order: order,
+        wire_len: hdr.wire_len,
+    }
+}
+
+/// Return raw 8-bit property bytes if `format == 8` (or `.None` otherwise).
+@inline(always)
+pub fn GetPropertyReply.value8(r: GetPropertyReply) -> Option<[u8]> {
+    if r.format == 8u8 {
+        .Some(r.value)
+    } else {
+        .None
+    }
+}
+
+/// Return a zero-alloc `U16Iter` over 16-bit property values if `format == 16`.
+@inline(always)
+pub fn GetPropertyReply.value16(r: GetPropertyReply) -> Option<U16Iter> {
+    if r.format == 16u8 {
+        .Some(U16Iter.new(r.value, r.byte_order))
+    } else {
+        .None
+    }
+}
+
+/// Return a zero-alloc `U32Iter` over 32-bit property values if `format == 32`.
+@inline(always)
+pub fn GetPropertyReply.value32(r: GetPropertyReply) -> Option<U32Iter> {
+    if r.format == 32u8 {
+        .Some(U32Iter.new(r.value, r.byte_order))
+    } else {
+        .None
+    }
+}
+
+/// `InternAtom` reply (`32` bytes).
+@derive(Copy, Eq, Show)
+pub struct InternAtomReply {
+    pub sequence: u16
+    pub length_words: u32
+    pub atom: u32
+    pub wire_len: u64
+}
+
+/// Parse an `InternAtomReply` from `buf`.
+pub fn InternAtomReply.parse(buf: [u8], order: ByteOrder) -> InternAtomReply fails { WireError } {
+    let hdr: ReplyHeaderView = ReplyHeaderView.parse(buf, order)?
+    InternAtomReply {
+        sequence: hdr.sequence,
+        length_words: hdr.length_words,
+        atom: load_u32(buf, 8u64, order),
+        wire_len: hdr.wire_len,
+    }
+}
+
+/// Zero-allocation `GetAtomName` reply (`32 + pad4(name_len)` bytes).
+@derive(Copy)
+pub struct GetAtomNameReply {
+    pub sequence: u16
+    pub length_words: u32
+    pub name: [u8]
+    pub wire_len: u64
+}
+
+/// Parse a `GetAtomNameReply` from `buf`.
+pub fn GetAtomNameReply.parse(buf: [u8], order: ByteOrder) -> GetAtomNameReply fails { WireError } {
+    let hdr: ReplyHeaderView = ReplyHeaderView.parse(buf, order)?
+    let name_len: u64 = load_u16(buf, 8u64, order).to_u64()
+    if hdr.extra_data.len() < name_len {
+        fail .Truncated {
+            needed: checked_add_u64(MIN_PACKET_LEN, name_len)?,
+            available: hdr.wire_len,
+        }
+    }
+    GetAtomNameReply {
+        sequence: hdr.sequence,
+        length_words: hdr.length_words,
+        name: hdr.extra_data[0u64..name_len],
+        wire_len: hdr.wire_len,
+    }
+}
+
+/// `QueryPointer` reply (`32` bytes).
+@derive(Copy, Eq, Show)
+pub struct QueryPointerReply {
+    pub same_screen: bool
+    pub sequence: u16
+    pub length_words: u32
+    pub root: u32
+    pub child: u32
+    pub root_x: i16
+    pub root_y: i16
+    pub win_x: i16
+    pub win_y: i16
+    pub mask: u16
+    pub wire_len: u64
+}
+
+/// Parse a `QueryPointerReply` from `buf`.
+pub fn QueryPointerReply.parse(buf: [u8], order: ByteOrder) -> QueryPointerReply fails { WireError } {
+    let hdr: ReplyHeaderView = ReplyHeaderView.parse(buf, order)?
+    QueryPointerReply {
+        same_screen: hdr.detail != 0u8,
+        sequence: hdr.sequence,
+        length_words: hdr.length_words,
+        root: load_u32(buf, 8u64, order),
+        child: load_u32(buf, 12u64, order),
+        root_x: load_i16(buf, 16u64, order),
+        root_y: load_i16(buf, 18u64, order),
+        win_x: load_i16(buf, 20u64, order),
+        win_y: load_i16(buf, 22u64, order),
+        mask: load_u16(buf, 24u64, order),
+        wire_len: hdr.wire_len,
+    }
+}
+
+/// Zero-allocation `ListExtensions` reply with `Str8Iter` over extension names.
+@derive(Copy)
+pub struct ListExtensionsReply {
+    pub sequence: u16
+    pub length_words: u32
+    pub names_len: u8
+    pub names_bytes: [u8]
+    pub wire_len: u64
+}
+
+/// Parse a `ListExtensionsReply` from `buf`, eagerly validating every `STR` entry.
+pub fn ListExtensionsReply.parse(
+    buf: [u8],
+    order: ByteOrder,
+) -> ListExtensionsReply fails { WireError } {
+    let hdr: ReplyHeaderView = ReplyHeaderView.parse(buf, order)?
+    let names_len: u8 = hdr.detail
+    let extra: [u8] = hdr.extra_data
+    let pos: u64 = 0u64
+    let i: u64 = 0u64
+    let count: u64 = names_len.to_u64()
+    while i < count {
+        if pos >= extra.len() {
+            fail .Truncated {
+                needed: checked_add_u64(MIN_PACKET_LEN, pos + 1u64)?,
+                available: hdr.wire_len,
+            }
+        }
+        let slen: u64 = extra[pos].to_u64()
+        let next_pos: u64 = checked_add_u64(pos + 1u64, slen)?
+        if next_pos > extra.len() {
+            fail .Truncated {
+                needed: checked_add_u64(MIN_PACKET_LEN, next_pos)?,
+                available: hdr.wire_len,
+            }
+        }
+        pos = next_pos
+        i += 1u64
+    }
+    ListExtensionsReply {
+        sequence: hdr.sequence,
+        length_words: hdr.length_words,
+        names_len,
+        names_bytes: extra[0u64..pos],
+        wire_len: hdr.wire_len,
+    }
+}
+
+/// Zero-allocation iterator over extension name byte slices (`STR8`) in `ListExtensionsReply`.
+@inline(always)
+pub fn ListExtensionsReply.names(r: ListExtensionsReply) -> Str8Iter {
+    Str8Iter {
+        data: r.names_bytes,
+        pos: 0u64,
+        remaining_count: r.names_len.to_u64(),
+    }
+}
+
+/// `QueryExtension` reply (`32` bytes).
+@derive(Copy, Eq, Show)
+pub struct QueryExtensionReply {
+    pub sequence: u16
+    pub length_words: u32
+    pub present: bool
+    pub major_opcode: u8
+    pub first_event: u8
+    pub first_error: u8
+    pub wire_len: u64
+}
+
+/// Parse a `QueryExtensionReply` from `buf`.
+pub fn QueryExtensionReply.parse(
+    buf: [u8],
+    order: ByteOrder,
+) -> QueryExtensionReply fails { WireError } {
+    let hdr: ReplyHeaderView = ReplyHeaderView.parse(buf, order)?
+    QueryExtensionReply {
+        sequence: hdr.sequence,
+        length_words: hdr.length_words,
+        present: buf[8u64] != 0u8,
+        major_opcode: buf[9u64],
+        first_event: buf[10u64],
+        first_error: buf[11u64],
+        wire_len: hdr.wire_len,
+    }
+}
+
+/// Zero-allocation `GetKeyboardMapping` reply with `U32Iter` over `Keysym` entries.
+@derive(Copy)
+pub struct GetKeyboardMappingReply {
+    pub keysyms_per_keycode: u8
+    pub sequence: u16
+    pub length_words: u32
+    pub keysyms_bytes: [u8]
+    pub byte_order: ByteOrder
+    pub wire_len: u64
+}
+
+/// Parse a `GetKeyboardMappingReply` from `buf` (`length_words` keysyms = `4 * length_words` bytes).
+pub fn GetKeyboardMappingReply.parse(
+    buf: [u8],
+    order: ByteOrder,
+) -> GetKeyboardMappingReply fails { WireError } {
+    let hdr: ReplyHeaderView = ReplyHeaderView.parse(buf, order)?
+    GetKeyboardMappingReply {
+        keysyms_per_keycode: hdr.detail,
+        sequence: hdr.sequence,
+        length_words: hdr.length_words,
+        keysyms_bytes: hdr.extra_data,
+        byte_order: order,
+        wire_len: hdr.wire_len,
+    }
+}
+
+/// Zero-allocation iterator over `Keysym` (`u32`) values in `GetKeyboardMappingReply`.
+@inline(always)
+pub fn GetKeyboardMappingReply.keysyms(r: GetKeyboardMappingReply) -> U32Iter {
+    U32Iter.new(r.keysyms_bytes, r.byte_order)
+}

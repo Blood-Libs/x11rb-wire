@@ -1,0 +1,1037 @@
+/// Canonical 4-byte aligned X11 wire request serializers:
+/// - `SliceX11Writer` (`@derive(Copy)`): zero-allocation streaming writer targeting caller `mut [u8]`.
+/// - `X11Writer`: owning writer backed by `std.bytes.Bytes`.
+///
+/// Emits `SetupRequest`, `CreateWindow`, `ChangeWindowAttributes`, `MapWindow`,
+/// `UnmapWindow`, `ConfigureWindow`, `InternAtom`, `ChangeProperty`, `GetProperty`,
+/// `QueryTree`, `GetGeometry`, `SendEvent`, `PutImage`, `PolyFillRectangle`,
+/// `CreateGC`, `FreeGC`, `QueryExtension`, and `GenericRequest` with automatic 4-byte
+/// zero padding and wire length encoding in `LsbFirst` or `MsbFirst` byte order.
+namespace x11rb_wire
+
+// ---------------------------------------------------------------------------
+// Internal Validation & Low-Level Slice Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn check_req_words(total_bytes: u64) -> u16 fails { WireError } {
+    let words: u64 = total_bytes / 4u64
+    if words == 0u64 || words > 65535u64 || (total_bytes & 3u64) != 0u64 {
+        fail .RequestTooLarge { byte_len: total_bytes }
+    }
+    words.to_u16()
+}
+
+@inline(always)
+priv fn check_value_mask(mask: u32, allowed_mask: u32, actual: u64) fails { WireError } {
+    if (mask & (0xFFFF_FFFFu32 ^ allowed_mask)) != 0u32 {
+        fail .InvalidValueMask {
+            mask,
+            expected_values: popcount_u32(mask & allowed_mask),
+            actual_values: actual,
+        }
+    }
+    let expected: u64 = popcount_u32(mask)
+    if expected != actual {
+        fail .InvalidValueMask { mask, expected_values: expected, actual_values: actual }
+    }
+}
+
+@inline(always)
+priv fn slice_reserve(dst: [u8], pos: u64, add: u64) -> u64 fails { WireError } {
+    let end: u64 = checked_add_u64(pos, add)?
+    if end > dst.len() {
+        fail .BufferTooSmall { needed: end, available: dst.len() }
+    }
+    end
+}
+
+@inline(always)
+priv fn slice_copy(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        dst[pos + i] = src[i]
+        i += 1u64
+    }
+    pos + n
+}
+
+@inline(always)
+priv fn slice_zero(mut dst: [u8], pos: u64, count: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < count {
+        dst[pos + i] = 0u8
+        i += 1u64
+    }
+    pos + count
+}
+
+@inline(always)
+priv fn slice_put_u32s(mut dst: [u8], pos0: u64, vals: [u32], order: ByteOrder) -> u64 {
+    let p: u64 = pos0
+    let i: u64 = 0u64
+    let n: u64 = vals.len()
+    while i < n {
+        store_u32(mut dst, p, vals[i], order)
+        p += 4u64
+        i += 1u64
+    }
+    p
+}
+
+@inline(always)
+priv fn bytes_push_zeros(mut b: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        b.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SliceX11Writer (Zero-Allocation into Caller `mut [u8]`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation streaming X11 request encoder writing directly into a caller-provided `mut [u8]`.
+@derive(Copy, Eq, Show)
+pub struct SliceX11Writer {
+    priv pos: u64
+    pub byte_order: ByteOrder
+}
+
+/// Create a new `SliceX11Writer` starting at byte offset `0` with the given `ByteOrder`.
+@inline(always)
+pub fn SliceX11Writer.new(byte_order: ByteOrder) -> SliceX11Writer {
+    SliceX11Writer { pos: 0u64, byte_order }
+}
+
+/// Number of bytes written into the destination slice so far.
+@inline(always)
+pub fn SliceX11Writer.len(w: SliceX11Writer) -> u64 {
+    w.pos
+}
+
+/// Reset the write cursor back to `0`.
+@inline(always)
+pub fn SliceX11Writer.reset(mut w: SliceX11Writer) {
+    w.pos = 0u64
+}
+
+/// Write an X11 `SetupRequest` (handshake) aligned to 4 bytes.
+pub fn SliceX11Writer.write_setup_request(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    major: u16,
+    minor: u16,
+    auth_name: [u8],
+    auth_data: [u8],
+) -> u64 fails { WireError } {
+    if auth_name.len() > 65535u64 || auth_data.len() > 65535u64 {
+        fail .RequestTooLarge { byte_len: auth_name.len() + auth_data.len() }
+    }
+    let name_pad: u64 = pad4_len(auth_name.len())
+    let data_pad: u64 = pad4_len(auth_data.len())
+    let req_len: u64 = 12u64 + auth_name.len() + name_pad + auth_data.len() + data_pad
+    let _ = slice_reserve(dst, w.pos, req_len)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = o.to_raw()
+    dst[p + 1u64] = 0u8
+    store_u16(mut dst, p + 2u64, major, o)
+    store_u16(mut dst, p + 4u64, minor, o)
+    store_u16(mut dst, p + 6u64, auth_name.len().to_u16(), o)
+    store_u16(mut dst, p + 8u64, auth_data.len().to_u16(), o)
+    dst[p + 10u64] = 0u8
+    dst[p + 11u64] = 0u8
+    p = slice_copy(mut dst, p + 12u64, auth_name)
+    p = slice_zero(mut dst, p, name_pad)
+    p = slice_copy(mut dst, p, auth_data)
+    p = slice_zero(mut dst, p, data_pad)
+    w.pos = p
+    req_len
+}
+
+/// Write a `CreateWindow` (opcode `1`) request with `value_mask` and `values`.
+pub fn SliceX11Writer.write_create_window(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    depth: u8,
+    wid: u32,
+    parent: u32,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+    border_width: u16,
+    class: u16,
+    visual: u32,
+    value_mask: u32,
+    values: [u32],
+) -> u64 fails { WireError } {
+    check_value_mask(value_mask, CW_ALL_MASK, values.len())?
+    let req_len: u64 = 32u64 + values.len() * 4u64
+    let words: u16 = check_req_words(req_len)?
+    let _ = slice_reserve(dst, w.pos, req_len)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = REQ_CREATE_WINDOW
+    dst[p + 1u64] = depth
+    store_u16(mut dst, p + 2u64, words, o)
+    store_u32(mut dst, p + 4u64, wid, o)
+    store_u32(mut dst, p + 8u64, parent, o)
+    store_u16(mut dst, p + 12u64, x.to_u16(), o)
+    store_u16(mut dst, p + 14u64, y.to_u16(), o)
+    store_u16(mut dst, p + 16u64, width, o)
+    store_u16(mut dst, p + 18u64, height, o)
+    store_u16(mut dst, p + 20u64, border_width, o)
+    store_u16(mut dst, p + 22u64, class, o)
+    store_u32(mut dst, p + 24u64, visual, o)
+    store_u32(mut dst, p + 28u64, value_mask, o)
+    w.pos = slice_put_u32s(mut dst, p + 32u64, values, o)
+    req_len
+}
+
+/// Write a `ChangeWindowAttributes` (opcode `2`) request.
+pub fn SliceX11Writer.write_change_window_attributes(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    window: u32,
+    value_mask: u32,
+    values: [u32],
+) -> u64 fails { WireError } {
+    check_value_mask(value_mask, CW_ALL_MASK, values.len())?
+    let req_len: u64 = 12u64 + values.len() * 4u64
+    let words: u16 = check_req_words(req_len)?
+    let _ = slice_reserve(dst, w.pos, req_len)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = REQ_CHANGE_WINDOW_ATTRIBUTES
+    dst[p + 1u64] = 0u8
+    store_u16(mut dst, p + 2u64, words, o)
+    store_u32(mut dst, p + 4u64, window, o)
+    store_u32(mut dst, p + 8u64, value_mask, o)
+    w.pos = slice_put_u32s(mut dst, p + 12u64, values, o)
+    req_len
+}
+
+/// Write a `MapWindow` (opcode `8`) request (8 bytes).
+pub fn SliceX11Writer.write_map_window(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    window: u32,
+) -> u64 fails { WireError } {
+    let _ = slice_reserve(dst, w.pos, 8u64)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = REQ_MAP_WINDOW
+    dst[p + 1u64] = 0u8
+    store_u16(mut dst, p + 2u64, 2u16, o)
+    store_u32(mut dst, p + 4u64, window, o)
+    w.pos = p + 8u64
+    8u64
+}
+
+/// Write an `UnmapWindow` (opcode `10`) request (8 bytes).
+pub fn SliceX11Writer.write_unmap_window(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    window: u32,
+) -> u64 fails { WireError } {
+    let _ = slice_reserve(dst, w.pos, 8u64)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = REQ_UNMAP_WINDOW
+    dst[p + 1u64] = 0u8
+    store_u16(mut dst, p + 2u64, 2u16, o)
+    store_u32(mut dst, p + 4u64, window, o)
+    w.pos = p + 8u64
+    8u64
+}
+
+/// Write a `ConfigureWindow` (opcode `12`) request with 16-bit `value_mask` and 32-bit `values`.
+pub fn SliceX11Writer.write_configure_window(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    window: u32,
+    value_mask: u16,
+    values: [u32],
+) -> u64 fails { WireError } {
+    check_value_mask(value_mask.to_u32(), CONFIG_WINDOW_ALL_MASK.to_u32(), values.len())?
+    let req_len: u64 = 12u64 + values.len() * 4u64
+    let words: u16 = check_req_words(req_len)?
+    let _ = slice_reserve(dst, w.pos, req_len)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = REQ_CONFIGURE_WINDOW
+    dst[p + 1u64] = 0u8
+    store_u16(mut dst, p + 2u64, words, o)
+    store_u32(mut dst, p + 4u64, window, o)
+    store_u16(mut dst, p + 8u64, value_mask, o)
+    dst[p + 10u64] = 0u8
+    dst[p + 11u64] = 0u8
+    w.pos = slice_put_u32s(mut dst, p + 12u64, values, o)
+    req_len
+}
+
+/// Write a `GetGeometry` (opcode `14`) request (8 bytes).
+pub fn SliceX11Writer.write_get_geometry(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    drawable: u32,
+) -> u64 fails { WireError } {
+    let _ = slice_reserve(dst, w.pos, 8u64)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = REQ_GET_GEOMETRY
+    dst[p + 1u64] = 0u8
+    store_u16(mut dst, p + 2u64, 2u16, o)
+    store_u32(mut dst, p + 4u64, drawable, o)
+    w.pos = p + 8u64
+    8u64
+}
+
+/// Write a `QueryTree` (opcode `15`) request (8 bytes).
+pub fn SliceX11Writer.write_query_tree(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    window: u32,
+) -> u64 fails { WireError } {
+    let _ = slice_reserve(dst, w.pos, 8u64)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = REQ_QUERY_TREE
+    dst[p + 1u64] = 0u8
+    store_u16(mut dst, p + 2u64, 2u16, o)
+    store_u32(mut dst, p + 4u64, window, o)
+    w.pos = p + 8u64
+    8u64
+}
+
+/// Write an `InternAtom` (opcode `16`) request with automatic 4-byte zero padding.
+pub fn SliceX11Writer.write_intern_atom(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    only_if_exists: bool,
+    name: [u8],
+) -> u64 fails { WireError } {
+    if name.len() > 65535u64 {
+        fail .RequestTooLarge { byte_len: name.len() }
+    }
+    let pad: u64 = pad4_len(name.len())
+    let req_len: u64 = 8u64 + name.len() + pad
+    let words: u16 = check_req_words(req_len)?
+    let _ = slice_reserve(dst, w.pos, req_len)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = REQ_INTERN_ATOM
+    dst[p + 1u64] = if only_if_exists { 1u8 } else { 0u8 }
+    store_u16(mut dst, p + 2u64, words, o)
+    store_u16(mut dst, p + 4u64, name.len().to_u16(), o)
+    dst[p + 6u64] = 0u8
+    dst[p + 7u64] = 0u8
+    p = slice_copy(mut dst, p + 8u64, name)
+    w.pos = slice_zero(mut dst, p, pad)
+    req_len
+}
+
+/// Write a `ChangeProperty` (opcode `18`) request (`format` in `{8, 16, 32}`).
+pub fn SliceX11Writer.write_change_property(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    mode: u8,
+    window: u32,
+    property: u32,
+    type_atom: u32,
+    format: u8,
+    data: [u8],
+) -> u64 fails { WireError } {
+    if format != 8u8 && format != 16u8 && format != 32u8 {
+        fail .InvalidPropertyFormat { format }
+    }
+    let elem: u64 = (format / 8u8).to_u64()
+    if (data.len() % elem) != 0u64 {
+        fail .InvalidAlignment { expected: elem, actual: data.len() }
+    }
+    let data_len: u64 = data.len() / elem
+    if data_len > 0xFFFF_FFFFu64 {
+        fail .RequestTooLarge { byte_len: data.len() }
+    }
+    let pad: u64 = pad4_len(data.len())
+    let req_len: u64 = checked_add_u64(24u64, checked_add_u64(data.len(), pad)?)?
+    let words: u16 = check_req_words(req_len)?
+    let _ = slice_reserve(dst, w.pos, req_len)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = REQ_CHANGE_PROPERTY
+    dst[p + 1u64] = mode
+    store_u16(mut dst, p + 2u64, words, o)
+    store_u32(mut dst, p + 4u64, window, o)
+    store_u32(mut dst, p + 8u64, property, o)
+    store_u32(mut dst, p + 12u64, type_atom, o)
+    dst[p + 16u64] = format
+    dst[p + 17u64] = 0u8
+    dst[p + 18u64] = 0u8
+    dst[p + 19u64] = 0u8
+    store_u32(mut dst, p + 20u64, data_len.to_u32(), o)
+    p = slice_copy(mut dst, p + 24u64, data)
+    w.pos = slice_zero(mut dst, p, pad)
+    req_len
+}
+
+/// Write a `GetProperty` (opcode `20`) request (24 bytes).
+pub fn SliceX11Writer.write_get_property(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    delete: bool,
+    window: u32,
+    property: u32,
+    type_atom: u32,
+    long_offset: u32,
+    long_length: u32,
+) -> u64 fails { WireError } {
+    let _ = slice_reserve(dst, w.pos, 24u64)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = REQ_GET_PROPERTY
+    dst[p + 1u64] = if delete { 1u8 } else { 0u8 }
+    store_u16(mut dst, p + 2u64, 6u16, o)
+    store_u32(mut dst, p + 4u64, window, o)
+    store_u32(mut dst, p + 8u64, property, o)
+    store_u32(mut dst, p + 12u64, type_atom, o)
+    store_u32(mut dst, p + 16u64, long_offset, o)
+    store_u32(mut dst, p + 20u64, long_length, o)
+    w.pos = p + 24u64
+    24u64
+}
+
+/// Write a `SendEvent` (opcode `25`) request (`44` bytes; `event32` must be exactly 32 bytes).
+pub fn SliceX11Writer.write_send_event(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    propagate: bool,
+    destination: u32,
+    event_mask: u32,
+    event32: [u8],
+) -> u64 fails { WireError } {
+    if event32.len() != MIN_PACKET_LEN {
+        fail .InvalidAlignment { expected: MIN_PACKET_LEN, actual: event32.len() }
+    }
+    let _ = slice_reserve(dst, w.pos, 44u64)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = REQ_SEND_EVENT
+    dst[p + 1u64] = if propagate { 1u8 } else { 0u8 }
+    store_u16(mut dst, p + 2u64, 11u16, o)
+    store_u32(mut dst, p + 4u64, destination, o)
+    store_u32(mut dst, p + 8u64, event_mask, o)
+    w.pos = slice_copy(mut dst, p + 12u64, event32)
+    44u64
+}
+
+/// Write a `CreateGC` (opcode `55`) request with 23-bit `value_mask` and `values`.
+pub fn SliceX11Writer.write_create_gc(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    cid: u32,
+    drawable: u32,
+    value_mask: u32,
+    values: [u32],
+) -> u64 fails { WireError } {
+    check_value_mask(value_mask, GC_ALL_MASK, values.len())?
+    let req_len: u64 = 16u64 + values.len() * 4u64
+    let words: u16 = check_req_words(req_len)?
+    let _ = slice_reserve(dst, w.pos, req_len)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = REQ_CREATE_GC
+    dst[p + 1u64] = 0u8
+    store_u16(mut dst, p + 2u64, words, o)
+    store_u32(mut dst, p + 4u64, cid, o)
+    store_u32(mut dst, p + 8u64, drawable, o)
+    store_u32(mut dst, p + 12u64, value_mask, o)
+    w.pos = slice_put_u32s(mut dst, p + 16u64, values, o)
+    req_len
+}
+
+/// Write a `FreeGC` (opcode `60`) request (8 bytes).
+pub fn SliceX11Writer.write_free_gc(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    gc: u32,
+) -> u64 fails { WireError } {
+    let _ = slice_reserve(dst, w.pos, 8u64)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = REQ_FREE_GC
+    dst[p + 1u64] = 0u8
+    store_u16(mut dst, p + 2u64, 2u16, o)
+    store_u32(mut dst, p + 4u64, gc, o)
+    w.pos = p + 8u64
+    8u64
+}
+
+/// Write a `PolyFillRectangle` (opcode `70`) request.
+pub fn SliceX11Writer.write_poly_fill_rectangle(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    drawable: u32,
+    gc: u32,
+    rects: [Rectangle],
+) -> u64 fails { WireError } {
+    let rect_bytes: u64 = checked_mul_u64(rects.len(), RECTANGLE_WIRE_LEN)?
+    let req_len: u64 = checked_add_u64(12u64, rect_bytes)?
+    let words: u16 = check_req_words(req_len)?
+    let _ = slice_reserve(dst, w.pos, req_len)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = REQ_POLY_FILL_RECTANGLE
+    dst[p + 1u64] = 0u8
+    store_u16(mut dst, p + 2u64, words, o)
+    store_u32(mut dst, p + 4u64, drawable, o)
+    store_u32(mut dst, p + 8u64, gc, o)
+    let cur: u64 = p + 12u64
+    let i: u64 = 0u64
+    while i < rects.len() {
+        let r: Rectangle = rects[i]
+        store_u16(mut dst, cur, r.x.to_u16(), o)
+        store_u16(mut dst, cur + 2u64, r.y.to_u16(), o)
+        store_u16(mut dst, cur + 4u64, r.width, o)
+        store_u16(mut dst, cur + 6u64, r.height, o)
+        cur += 8u64
+        i += 1u64
+    }
+    w.pos = cur
+    req_len
+}
+
+/// Write a `PutImage` (opcode `72`) request with automatic 4-byte zero padding.
+pub fn SliceX11Writer.write_put_image(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    format: u8,
+    drawable: u32,
+    gc: u32,
+    width: u16,
+    height: u16,
+    dst_x: i16,
+    dst_y: i16,
+    left_pad: u8,
+    depth: u8,
+    data: [u8],
+) -> u64 fails { WireError } {
+    let pad: u64 = pad4_len(data.len())
+    let req_len: u64 = checked_add_u64(24u64, checked_add_u64(data.len(), pad)?)?
+    let words: u16 = check_req_words(req_len)?
+    let _ = slice_reserve(dst, w.pos, req_len)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = REQ_PUT_IMAGE
+    dst[p + 1u64] = format
+    store_u16(mut dst, p + 2u64, words, o)
+    store_u32(mut dst, p + 4u64, drawable, o)
+    store_u32(mut dst, p + 8u64, gc, o)
+    store_u16(mut dst, p + 12u64, width, o)
+    store_u16(mut dst, p + 14u64, height, o)
+    store_u16(mut dst, p + 16u64, dst_x.to_u16(), o)
+    store_u16(mut dst, p + 18u64, dst_y.to_u16(), o)
+    dst[p + 20u64] = left_pad
+    dst[p + 21u64] = depth
+    dst[p + 22u64] = 0u8
+    dst[p + 23u64] = 0u8
+    p = slice_copy(mut dst, p + 24u64, data)
+    w.pos = slice_zero(mut dst, p, pad)
+    req_len
+}
+
+/// Write a `QueryExtension` (opcode `98`) request with automatic 4-byte zero padding.
+pub fn SliceX11Writer.write_query_extension(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    name: [u8],
+) -> u64 fails { WireError } {
+    if name.len() > 65535u64 {
+        fail .RequestTooLarge { byte_len: name.len() }
+    }
+    let pad: u64 = pad4_len(name.len())
+    let req_len: u64 = 8u64 + name.len() + pad
+    let words: u16 = check_req_words(req_len)?
+    let _ = slice_reserve(dst, w.pos, req_len)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = REQ_QUERY_EXTENSION
+    dst[p + 1u64] = 0u8
+    store_u16(mut dst, p + 2u64, words, o)
+    store_u16(mut dst, p + 4u64, name.len().to_u16(), o)
+    dst[p + 6u64] = 0u8
+    dst[p + 7u64] = 0u8
+    p = slice_copy(mut dst, p + 8u64, name)
+    w.pos = slice_zero(mut dst, p, pad)
+    req_len
+}
+
+/// Write a `GenericRequest` (any core or extension opcode) with 4-byte header + auto padding.
+pub fn SliceX11Writer.write_generic_request(
+    mut w: SliceX11Writer,
+    mut dst: [u8],
+    major_opcode: u8,
+    minor_opcode: u8,
+    payload: [u8],
+) -> u64 fails { WireError } {
+    let pad: u64 = pad4_len(payload.len())
+    let req_len: u64 = checked_add_u64(4u64, checked_add_u64(payload.len(), pad)?)?
+    let words: u16 = check_req_words(req_len)?
+    let _ = slice_reserve(dst, w.pos, req_len)?
+    let p: u64 = w.pos
+    let o: ByteOrder = w.byte_order
+    dst[p] = major_opcode
+    dst[p + 1u64] = minor_opcode
+    store_u16(mut dst, p + 2u64, words, o)
+    p = slice_copy(mut dst, p + 4u64, payload)
+    w.pos = slice_zero(mut dst, p, pad)
+    req_len
+}
+
+// ---------------------------------------------------------------------------
+// X11Writer (Owning Buffer Backed by `std.bytes.Bytes`)
+// ---------------------------------------------------------------------------
+
+/// Owning X11 wire request serializer backed by `std.bytes.Bytes`.
+pub struct X11Writer {
+    priv buf: std.bytes.Bytes
+    pub byte_order: ByteOrder
+}
+
+/// Create a new `X11Writer` with default capacity (`128` bytes).
+pub fn X11Writer.new(byte_order: ByteOrder) -> X11Writer {
+    X11Writer.with_capacity(byte_order, 128u64)
+}
+
+/// Create a new `X11Writer` with explicit initial buffer capacity.
+pub fn X11Writer.with_capacity(byte_order: ByteOrder, cap: u64) -> X11Writer {
+    X11Writer {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        byte_order,
+    }
+}
+
+/// Number of bytes buffered so far.
+@inline(always)
+pub fn X11Writer.len(w: X11Writer) -> u64 {
+    w.buf.len()
+}
+
+/// Borrow the accumulated wire bytes as `[u8]`.
+@inline(always)
+pub fn X11Writer.as_bytes(w: X11Writer) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Clear the internal buffer while retaining allocated capacity.
+@inline(always)
+pub fn X11Writer.clear(mut w: X11Writer) {
+    w.buf.clear()
+}
+
+/// Consume this writer and return the owned `Vec<u8>`.
+pub fn X11Writer.into_vec(move w: X11Writer) -> Vec<u8> {
+    match move w {
+        X11Writer { buf, .. } => buf.into_vec(),
+    }
+}
+
+priv fn push_u32_slice(mut b: std.bytes.Bytes, vals: [u32], order: ByteOrder) {
+    let i: u64 = 0u64
+    let n: u64 = vals.len()
+    while i < n {
+        push_u32_order(mut b, vals[i], order)
+        i += 1u64
+    }
+}
+
+/// Append an X11 `SetupRequest` aligned to 4 bytes.
+pub fn X11Writer.write_setup_request(
+    mut w: X11Writer,
+    major: u16,
+    minor: u16,
+    auth_name: [u8],
+    auth_data: [u8],
+) -> u64 fails { WireError } {
+    if auth_name.len() > 65535u64 || auth_data.len() > 65535u64 {
+        fail .RequestTooLarge { byte_len: auth_name.len() + auth_data.len() }
+    }
+    let name_pad: u64 = pad4_len(auth_name.len())
+    let data_pad: u64 = pad4_len(auth_data.len())
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(o.to_raw())
+    w.buf.push_byte(0u8)
+    push_u16_order(mut w.buf, major, o)
+    push_u16_order(mut w.buf, minor, o)
+    push_u16_order(mut w.buf, auth_name.len().to_u16(), o)
+    push_u16_order(mut w.buf, auth_data.len().to_u16(), o)
+    bytes_push_zeros(mut w.buf, 2u64)
+    w.buf.push_bytes(auth_name)
+    bytes_push_zeros(mut w.buf, name_pad)
+    w.buf.push_bytes(auth_data)
+    bytes_push_zeros(mut w.buf, data_pad)
+    12u64 + auth_name.len() + name_pad + auth_data.len() + data_pad
+}
+
+/// Append a `CreateWindow` (opcode `1`) request.
+pub fn X11Writer.write_create_window(
+    mut w: X11Writer,
+    depth: u8,
+    wid: u32,
+    parent: u32,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+    border_width: u16,
+    class: u16,
+    visual: u32,
+    value_mask: u32,
+    values: [u32],
+) -> u64 fails { WireError } {
+    check_value_mask(value_mask, CW_ALL_MASK, values.len())?
+    let req_len: u64 = 32u64 + values.len() * 4u64
+    let words: u16 = check_req_words(req_len)?
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(REQ_CREATE_WINDOW)
+    w.buf.push_byte(depth)
+    push_u16_order(mut w.buf, words, o)
+    push_u32_order(mut w.buf, wid, o)
+    push_u32_order(mut w.buf, parent, o)
+    push_u16_order(mut w.buf, x.to_u16(), o)
+    push_u16_order(mut w.buf, y.to_u16(), o)
+    push_u16_order(mut w.buf, width, o)
+    push_u16_order(mut w.buf, height, o)
+    push_u16_order(mut w.buf, border_width, o)
+    push_u16_order(mut w.buf, class, o)
+    push_u32_order(mut w.buf, visual, o)
+    push_u32_order(mut w.buf, value_mask, o)
+    push_u32_slice(mut w.buf, values, o)
+    req_len
+}
+
+/// Append a `ChangeWindowAttributes` (opcode `2`) request.
+pub fn X11Writer.write_change_window_attributes(
+    mut w: X11Writer,
+    window: u32,
+    value_mask: u32,
+    values: [u32],
+) -> u64 fails { WireError } {
+    check_value_mask(value_mask, CW_ALL_MASK, values.len())?
+    let req_len: u64 = 12u64 + values.len() * 4u64
+    let words: u16 = check_req_words(req_len)?
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(REQ_CHANGE_WINDOW_ATTRIBUTES)
+    w.buf.push_byte(0u8)
+    push_u16_order(mut w.buf, words, o)
+    push_u32_order(mut w.buf, window, o)
+    push_u32_order(mut w.buf, value_mask, o)
+    push_u32_slice(mut w.buf, values, o)
+    req_len
+}
+
+/// Append a `MapWindow` (opcode `8`) request.
+pub fn X11Writer.write_map_window(mut w: X11Writer, window: u32) -> u64 {
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(REQ_MAP_WINDOW)
+    w.buf.push_byte(0u8)
+    push_u16_order(mut w.buf, 2u16, o)
+    push_u32_order(mut w.buf, window, o)
+    8u64
+}
+
+/// Append an `UnmapWindow` (opcode `10`) request.
+pub fn X11Writer.write_unmap_window(mut w: X11Writer, window: u32) -> u64 {
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(REQ_UNMAP_WINDOW)
+    w.buf.push_byte(0u8)
+    push_u16_order(mut w.buf, 2u16, o)
+    push_u32_order(mut w.buf, window, o)
+    8u64
+}
+
+/// Append a `ConfigureWindow` (opcode `12`) request.
+pub fn X11Writer.write_configure_window(
+    mut w: X11Writer,
+    window: u32,
+    value_mask: u16,
+    values: [u32],
+) -> u64 fails { WireError } {
+    check_value_mask(value_mask.to_u32(), CONFIG_WINDOW_ALL_MASK.to_u32(), values.len())?
+    let req_len: u64 = 12u64 + values.len() * 4u64
+    let words: u16 = check_req_words(req_len)?
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(REQ_CONFIGURE_WINDOW)
+    w.buf.push_byte(0u8)
+    push_u16_order(mut w.buf, words, o)
+    push_u32_order(mut w.buf, window, o)
+    push_u16_order(mut w.buf, value_mask, o)
+    bytes_push_zeros(mut w.buf, 2u64)
+    push_u32_slice(mut w.buf, values, o)
+    req_len
+}
+
+/// Append a `GetGeometry` (opcode `14`) request.
+pub fn X11Writer.write_get_geometry(mut w: X11Writer, drawable: u32) -> u64 {
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(REQ_GET_GEOMETRY)
+    w.buf.push_byte(0u8)
+    push_u16_order(mut w.buf, 2u16, o)
+    push_u32_order(mut w.buf, drawable, o)
+    8u64
+}
+
+/// Append a `QueryTree` (opcode `15`) request.
+pub fn X11Writer.write_query_tree(mut w: X11Writer, window: u32) -> u64 {
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(REQ_QUERY_TREE)
+    w.buf.push_byte(0u8)
+    push_u16_order(mut w.buf, 2u16, o)
+    push_u32_order(mut w.buf, window, o)
+    8u64
+}
+
+/// Append an `InternAtom` (opcode `16`) request.
+pub fn X11Writer.write_intern_atom(
+    mut w: X11Writer,
+    only_if_exists: bool,
+    name: [u8],
+) -> u64 fails { WireError } {
+    if name.len() > 65535u64 {
+        fail .RequestTooLarge { byte_len: name.len() }
+    }
+    let pad: u64 = pad4_len(name.len())
+    let req_len: u64 = 8u64 + name.len() + pad
+    let words: u16 = check_req_words(req_len)?
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(REQ_INTERN_ATOM)
+    w.buf.push_byte(if only_if_exists { 1u8 } else { 0u8 })
+    push_u16_order(mut w.buf, words, o)
+    push_u16_order(mut w.buf, name.len().to_u16(), o)
+    bytes_push_zeros(mut w.buf, 2u64)
+    w.buf.push_bytes(name)
+    bytes_push_zeros(mut w.buf, pad)
+    req_len
+}
+
+/// Append a `ChangeProperty` (opcode `18`) request.
+pub fn X11Writer.write_change_property(
+    mut w: X11Writer,
+    mode: u8,
+    window: u32,
+    property: u32,
+    type_atom: u32,
+    format: u8,
+    data: [u8],
+) -> u64 fails { WireError } {
+    if format != 8u8 && format != 16u8 && format != 32u8 {
+        fail .InvalidPropertyFormat { format }
+    }
+    let elem: u64 = (format / 8u8).to_u64()
+    if (data.len() % elem) != 0u64 {
+        fail .InvalidAlignment { expected: elem, actual: data.len() }
+    }
+    let data_len: u64 = data.len() / elem
+    if data_len > 0xFFFF_FFFFu64 {
+        fail .RequestTooLarge { byte_len: data.len() }
+    }
+    let pad: u64 = pad4_len(data.len())
+    let req_len: u64 = checked_add_u64(24u64, checked_add_u64(data.len(), pad)?)?
+    let words: u16 = check_req_words(req_len)?
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(REQ_CHANGE_PROPERTY)
+    w.buf.push_byte(mode)
+    push_u16_order(mut w.buf, words, o)
+    push_u32_order(mut w.buf, window, o)
+    push_u32_order(mut w.buf, property, o)
+    push_u32_order(mut w.buf, type_atom, o)
+    w.buf.push_byte(format)
+    bytes_push_zeros(mut w.buf, 3u64)
+    push_u32_order(mut w.buf, data_len.to_u32(), o)
+    w.buf.push_bytes(data)
+    bytes_push_zeros(mut w.buf, pad)
+    req_len
+}
+
+/// Append a `GetProperty` (opcode `20`) request.
+pub fn X11Writer.write_get_property(
+    mut w: X11Writer,
+    delete: bool,
+    window: u32,
+    property: u32,
+    type_atom: u32,
+    long_offset: u32,
+    long_length: u32,
+) -> u64 {
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(REQ_GET_PROPERTY)
+    w.buf.push_byte(if delete { 1u8 } else { 0u8 })
+    push_u16_order(mut w.buf, 6u16, o)
+    push_u32_order(mut w.buf, window, o)
+    push_u32_order(mut w.buf, property, o)
+    push_u32_order(mut w.buf, type_atom, o)
+    push_u32_order(mut w.buf, long_offset, o)
+    push_u32_order(mut w.buf, long_length, o)
+    24u64
+}
+
+/// Append a `SendEvent` (opcode `25`) request (`event32` must be 32 bytes).
+pub fn X11Writer.write_send_event(
+    mut w: X11Writer,
+    propagate: bool,
+    destination: u32,
+    event_mask: u32,
+    event32: [u8],
+) -> u64 fails { WireError } {
+    if event32.len() != MIN_PACKET_LEN {
+        fail .InvalidAlignment { expected: MIN_PACKET_LEN, actual: event32.len() }
+    }
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(REQ_SEND_EVENT)
+    w.buf.push_byte(if propagate { 1u8 } else { 0u8 })
+    push_u16_order(mut w.buf, 11u16, o)
+    push_u32_order(mut w.buf, destination, o)
+    push_u32_order(mut w.buf, event_mask, o)
+    w.buf.push_bytes(event32)
+    44u64
+}
+
+/// Append a `CreateGC` (opcode `55`) request.
+pub fn X11Writer.write_create_gc(
+    mut w: X11Writer,
+    cid: u32,
+    drawable: u32,
+    value_mask: u32,
+    values: [u32],
+) -> u64 fails { WireError } {
+    check_value_mask(value_mask, GC_ALL_MASK, values.len())?
+    let req_len: u64 = 16u64 + values.len() * 4u64
+    let words: u16 = check_req_words(req_len)?
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(REQ_CREATE_GC)
+    w.buf.push_byte(0u8)
+    push_u16_order(mut w.buf, words, o)
+    push_u32_order(mut w.buf, cid, o)
+    push_u32_order(mut w.buf, drawable, o)
+    push_u32_order(mut w.buf, value_mask, o)
+    push_u32_slice(mut w.buf, values, o)
+    req_len
+}
+
+/// Append a `FreeGC` (opcode `60`) request.
+pub fn X11Writer.write_free_gc(mut w: X11Writer, gc: u32) -> u64 {
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(REQ_FREE_GC)
+    w.buf.push_byte(0u8)
+    push_u16_order(mut w.buf, 2u16, o)
+    push_u32_order(mut w.buf, gc, o)
+    8u64
+}
+
+/// Append a `PolyFillRectangle` (opcode `70`) request.
+pub fn X11Writer.write_poly_fill_rectangle(
+    mut w: X11Writer,
+    drawable: u32,
+    gc: u32,
+    rects: [Rectangle],
+) -> u64 fails { WireError } {
+    let rect_bytes: u64 = checked_mul_u64(rects.len(), RECTANGLE_WIRE_LEN)?
+    let req_len: u64 = checked_add_u64(12u64, rect_bytes)?
+    let words: u16 = check_req_words(req_len)?
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(REQ_POLY_FILL_RECTANGLE)
+    w.buf.push_byte(0u8)
+    push_u16_order(mut w.buf, words, o)
+    push_u32_order(mut w.buf, drawable, o)
+    push_u32_order(mut w.buf, gc, o)
+    let i: u64 = 0u64
+    while i < rects.len() {
+        let r: Rectangle = rects[i]
+        push_u16_order(mut w.buf, r.x.to_u16(), o)
+        push_u16_order(mut w.buf, r.y.to_u16(), o)
+        push_u16_order(mut w.buf, r.width, o)
+        push_u16_order(mut w.buf, r.height, o)
+        i += 1u64
+    }
+    req_len
+}
+
+/// Append a `PutImage` (opcode `72`) request with automatic 4-byte zero padding.
+pub fn X11Writer.write_put_image(
+    mut w: X11Writer,
+    format: u8,
+    drawable: u32,
+    gc: u32,
+    width: u16,
+    height: u16,
+    dst_x: i16,
+    dst_y: i16,
+    left_pad: u8,
+    depth: u8,
+    data: [u8],
+) -> u64 fails { WireError } {
+    let pad: u64 = pad4_len(data.len())
+    let req_len: u64 = checked_add_u64(24u64, checked_add_u64(data.len(), pad)?)?
+    let words: u16 = check_req_words(req_len)?
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(REQ_PUT_IMAGE)
+    w.buf.push_byte(format)
+    push_u16_order(mut w.buf, words, o)
+    push_u32_order(mut w.buf, drawable, o)
+    push_u32_order(mut w.buf, gc, o)
+    push_u16_order(mut w.buf, width, o)
+    push_u16_order(mut w.buf, height, o)
+    push_u16_order(mut w.buf, dst_x.to_u16(), o)
+    push_u16_order(mut w.buf, dst_y.to_u16(), o)
+    w.buf.push_byte(left_pad)
+    w.buf.push_byte(depth)
+    bytes_push_zeros(mut w.buf, 2u64)
+    w.buf.push_bytes(data)
+    bytes_push_zeros(mut w.buf, pad)
+    req_len
+}
+
+/// Append a `QueryExtension` (opcode `98`) request with automatic 4-byte zero padding.
+pub fn X11Writer.write_query_extension(
+    mut w: X11Writer,
+    name: [u8],
+) -> u64 fails { WireError } {
+    if name.len() > 65535u64 {
+        fail .RequestTooLarge { byte_len: name.len() }
+    }
+    let pad: u64 = pad4_len(name.len())
+    let req_len: u64 = 8u64 + name.len() + pad
+    let words: u16 = check_req_words(req_len)?
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(REQ_QUERY_EXTENSION)
+    w.buf.push_byte(0u8)
+    push_u16_order(mut w.buf, words, o)
+    push_u16_order(mut w.buf, name.len().to_u16(), o)
+    bytes_push_zeros(mut w.buf, 2u64)
+    w.buf.push_bytes(name)
+    bytes_push_zeros(mut w.buf, pad)
+    req_len
+}
+
+/// Append a `GenericRequest` (any core or extension opcode) with 4-byte header + auto padding.
+pub fn X11Writer.write_generic_request(
+    mut w: X11Writer,
+    major_opcode: u8,
+    minor_opcode: u8,
+    payload: [u8],
+) -> u64 fails { WireError } {
+    let pad: u64 = pad4_len(payload.len())
+    let req_len: u64 = checked_add_u64(4u64, checked_add_u64(payload.len(), pad)?)?
+    let words: u16 = check_req_words(req_len)?
+    let o: ByteOrder = w.byte_order
+    w.buf.push_byte(major_opcode)
+    w.buf.push_byte(minor_opcode)
+    push_u16_order(mut w.buf, words, o)
+    w.buf.push_bytes(payload)
+    bytes_push_zeros(mut w.buf, pad)
+    req_len
+}

@@ -1,0 +1,433 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across Setup, Events/Errors,
+/// Replies, `SliceX11Writer` + Request round-trip, and `.Xauthority`, plus `std.Tape`
+/// property tests and 0-trap fuzzing over arbitrary bytes.
+namespace x11rb_wire
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_setup_walk(buf: [u8], order: ByteOrder) -> u64 fails { WireError } {
+    let resp: SetupResponse = SetupResponse.parse(buf, order)?
+    let .Success(s) = resp else { return 0u64 }
+    let acc: u64 = s.release_number.to_u64()
+        + s.resource_id_base.to_u64()
+        + s.resource_id_mask.to_u64()
+        + s.vendor.len()
+    let fit: FormatIter = s.pixmap_formats()
+    loop {
+        let .Some(f) = fit.next() else { break }
+        acc = acc + f.depth.to_u64() + f.bits_per_pixel.to_u64() + f.scanline_pad.to_u64()
+    }
+    let sit: ScreenIter = s.roots()
+    loop {
+        let .Some(scr) = sit.next() else { break }
+        acc = acc + scr.root.to_u64() + scr.width_in_pixels.to_u64() + scr.height_in_pixels.to_u64()
+        let dit: DepthIter = scr.depths()
+        loop {
+            let .Some(dep) = dit.next() else { break }
+            acc = acc + dep.depth.to_u64()
+            let vit: VisualTypeIter = dep.visuals()
+            loop {
+                let .Some(vis) = vit.next() else { break }
+                acc = acc + vis.visual_id.to_u64() + vis.red_mask.to_u64()
+            }
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_server_stream(
+    err_pkt: [u8],
+    key_pkt: [u8],
+    cm_pkt: [u8],
+    ge_pkt: [u8],
+    qt_pkt: [u8],
+    gp_pkt: [u8],
+    le_pkt: [u8],
+) -> u64 fails { WireError } {
+    let acc: u64 = 0u64
+    let e: ErrorView = ErrorView.parse(err_pkt, .LsbFirst)?
+    acc = acc + e.error_code.to_u64() + e.bad_value.to_u64()
+
+    let ev1: EventView = EventView.parse(key_pkt, .LsbFirst)?
+    if ev1 is .KeyPress(kp) {
+        acc = acc + kp.detail.to_u64() + kp.event.to_u64()
+    }
+    let ev2: EventView = EventView.parse(cm_pkt, .LsbFirst)?
+    if ev2 is .ClientMessage(cm) {
+        let .Data32(w) = cm.payload()? else { return 0u64 }
+        acc = acc + w[0u64].to_u64() + w[4u64].to_u64()
+    }
+    let ev3: EventView = EventView.parse(ge_pkt, .LsbFirst)?
+    if ev3 is .GeGeneric(ge) {
+        acc = acc + ge.extension.to_u64() + ge.event_type.to_u64() + ge.extra_data.len()
+    }
+
+    let qt: QueryTreeReply = QueryTreeReply.parse(qt_pkt, .LsbFirst)?
+    let cit: U32Iter = qt.children()
+    loop {
+        let .Some(ch) = cit.next() else { break }
+        acc = acc + ch.to_u64()
+    }
+
+    let gp: GetPropertyReply = GetPropertyReply.parse(gp_pkt, .LsbFirst)?
+    if gp.value32() is .Some(pit0) {
+        let pit: U32Iter = pit0
+        loop {
+            let .Some(v) = pit.next() else { break }
+            acc = acc + v.to_u64()
+        }
+    }
+
+    let le: ListExtensionsReply = ListExtensionsReply.parse(le_pkt, .LsbFirst)?
+    let sit: Str8Iter = le.names()
+    loop {
+        let .Some(nm) = sit.next() else { break }
+        acc = acc + nm.len()
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_slice_writer_and_requests() -> u64 fails { WireError } {
+    let buf: [u8; 512] = [0u8; 512]
+    let sw: SliceX11Writer = SliceX11Writer.new(.LsbFirst)
+    let _ = sw.write_create_window(
+        mut buf, 24u8, 100u32, 1u32, 0i16, 0i16, 640u16, 480u16, 0u16,
+        WINDOW_CLASS_INPUT_OUTPUT, 0x21u32, CW_BACK_PIXEL | CW_EVENT_MASK,
+        [0x0011_2233u32, EVENT_MASK_EXPOSURE],
+    )?
+    let _ = sw.write_configure_window(
+        mut buf, 100u32, CONFIG_WINDOW_X | CONFIG_WINDOW_Y, [10u32, 20u32],
+    )?
+    let _ = sw.write_intern_atom(mut buf, false, "WM_PROTOCOLS")?
+    let _ = sw.write_change_property(
+        mut buf, PROP_MODE_REPLACE, 100u32, 39u32, 31u32, 8u8, "BloodX11",
+    )?
+    let _ = sw.write_poly_fill_rectangle(
+        mut buf, 100u32, 200u32, [Rectangle { x: 1i16, y: 2i16, width: 30u16, height: 40u16 }],
+    )?
+    let _ = sw.write_create_gc(mut buf, 200u32, 100u32, GC_FOREGROUND, [0x00FF_0000u32])?
+    let _ = sw.write_map_window(mut buf, 100u32)?
+    let _ = sw.write_query_extension(mut buf, "MIT-SHM")?
+
+    let stream: [u8] = buf[0u64..sw.len()]
+    let pos: u64 = 0u64
+    let acc: u64 = 0u64
+    while pos < stream.len() {
+        let rv: RequestView = RequestView.parse(stream[pos..stream.len()], .LsbFirst, false)?
+        match rv {
+            .CreateWindow(r) => {
+                let it: U32Iter = r.values()
+                loop {
+                    let .Some(v) = it.next() else { break }
+                    acc = acc + v.to_u64()
+                }
+            },
+            .PolyFillRectangle(r) => {
+                let rit: RectangleIter = r.rectangles()
+                loop {
+                    let .Some(rc) = rit.next() else { break }
+                    acc = acc + rc.width.to_u64() + rc.height.to_u64()
+                }
+            },
+            .InternAtom(r) => acc = acc + r.name.len(),
+            .ChangeProperty(r) => acc = acc + r.data.len(),
+            .QueryExtension(r) => acc = acc + r.name.len(),
+            _ => acc = acc + rv.wire_len(),
+        }
+        pos += rv.wire_len()
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_xauth_lookup(raw: [u8]) -> u64 fails { WireError } {
+    let acc: u64 = 0u64
+    let it: AuthEntryIter = AuthEntryIter.new(raw)
+    loop {
+        let .Some(e) = it.next()? else { break }
+        acc = acc + e.family.to_u64() + e.address.len() + e.data.len()
+    }
+    if find_auth_entry(raw, AUTH_FAMILY_LOCAL, "ZweiLED", "1", "bar")? is .Some(m) {
+        acc = acc + m.data.len()
+    }
+    acc
+}
+
+test "zero_alloc_proofs_setup_events_replies_writer_xauth" {
+    let setup_vec: Vec<u8> = build_upstream_setup_sample(.LsbFirst)
+    assert zero_alloc_setup_walk(setup_vec.view_of(), .LsbFirst)? > 0u64
+
+    let err_pkt: [u8; 32] = [0u8; 32]
+    err_pkt[1u64] = ERROR_WINDOW
+    store_u32(mut err_pkt, 4u64, 0x99u32, .LsbFirst)
+
+    let key_pkt: [u8; 32] = [0u8; 32]
+    key_pkt[0u64] = EVENT_KEY_PRESS
+    key_pkt[1u64] = 38u8
+    store_u32(mut key_pkt, 12u64, 0x0400_0001u32, .LsbFirst)
+
+    let cm_pkt: [u8; 32] = [0u8; 32]
+    cm_pkt[0u64] = EVENT_CLIENT_MESSAGE | SEND_EVENT_MASK
+    cm_pkt[1u64] = 32u8
+    store_u32(mut cm_pkt, 12u64, 10u32, .LsbFirst)
+    store_u32(mut cm_pkt, 28u64, 50u32, .LsbFirst)
+
+    let ge_pkt: [u8; 40] = [0u8; 40]
+    ge_pkt[0u64] = EVENT_GE_GENERIC
+    ge_pkt[1u64] = 131u8
+    store_u32(mut ge_pkt, 4u64, 2u32, .LsbFirst)
+    store_u16(mut ge_pkt, 8u64, 4u16, .LsbFirst)
+
+    let qt_pkt: [u8; 40] = [0u8; 40]
+    qt_pkt[0u64] = RESPONSE_REPLY
+    store_u32(mut qt_pkt, 4u64, 2u32, .LsbFirst)
+    store_u16(mut qt_pkt, 16u64, 2u16, .LsbFirst)
+    store_u32(mut qt_pkt, 32u64, 11u32, .LsbFirst)
+    store_u32(mut qt_pkt, 36u64, 22u32, .LsbFirst)
+
+    let gp_pkt: [u8; 36] = [0u8; 36]
+    gp_pkt[0u64] = RESPONSE_REPLY
+    gp_pkt[1u64] = 32u8
+    store_u32(mut gp_pkt, 4u64, 1u32, .LsbFirst)
+    store_u32(mut gp_pkt, 16u64, 1u32, .LsbFirst)
+    store_u32(mut gp_pkt, 32u64, 0xABCDu32, .LsbFirst)
+
+    let le_pkt: [u8; 40] = [0u8; 40]
+    le_pkt[0u64] = RESPONSE_REPLY
+    le_pkt[1u64] = 1u8
+    store_u32(mut le_pkt, 4u64, 2u32, .LsbFirst)
+    le_pkt[32u64] = 5u8
+    le_pkt[33u64] = 82u8
+    le_pkt[34u64] = 65u8
+    le_pkt[35u64] = 78u8
+    le_pkt[36u64] = 68u8
+    le_pkt[37u64] = 82u8
+
+    assert zero_alloc_server_stream(err_pkt, key_pkt, cm_pkt, ge_pkt, qt_pkt, gp_pkt, le_pkt)? > 0u64
+    assert zero_alloc_slice_writer_and_requests()? > 0u64
+
+    let xauth_raw: [u8; 25] = [
+        0x01u8, 0x00u8, 0x00u8, 0x07u8, 0x5Au8, 0x77u8, 0x65u8, 0x69u8, 0x4Cu8, 0x45u8, 0x44u8,
+        0x00u8, 0x01u8, 0x31u8, 0x00u8, 0x03u8, 0x62u8, 0x61u8, 0x72u8, 0x00u8, 0x04u8, 0xDEu8,
+        0xADu8, 0xBEu8, 0xEFu8,
+    ]
+    assert zero_alloc_xauth_lookup(xauth_raw)? > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+test "prop_setup_request_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ord: ByteOrder = if t.pick(2u64) == 0u64 { .LsbFirst } else { .MsbFirst }
+    let major: u16 = t.pick(100u64).to_u16()
+    let minor: u16 = t.pick(100u64).to_u16()
+    let nlen: u64 = t.pick(24u64)
+    let dlen: u64 = t.pick(24u64)
+    let name: Vec<u8> = Vec.with_capacity<u8>(nlen)
+    let data: Vec<u8> = Vec.with_capacity<u8>(dlen)
+    let i: u64 = 0u64
+    while i < nlen {
+        name.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < dlen {
+        data.push(t.pick(256u64).to_u8())
+        j += 1u64
+    }
+
+    let w: X11Writer = X11Writer.new(ord)
+    let n1: u64 = w.write_setup_request(major, minor, name.view_of(), data.view_of())?
+    let sbuf: [u8; 128] = [0u8; 128]
+    let sw: SliceX11Writer = SliceX11Writer.new(ord)
+    let n2: u64 = sw.write_setup_request(mut sbuf, major, minor, name.view_of(), data.view_of())?
+    assert n1 == n2
+    assert slice_eq(w.as_bytes(), sbuf[0u64..n2])
+
+    let parsed: SetupRequestView = SetupRequestView.parse(w.as_bytes())?
+    assert parsed.byte_order == ord
+    assert parsed.protocol_major_version == major
+    assert parsed.protocol_minor_version == minor
+    assert slice_eq(parsed.auth_name, name.view_of())
+    assert slice_eq(parsed.auth_data, data.view_of())
+    assert parsed.wire_len == n1
+}
+
+test "prop_requests_roundtrip_and_padding" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ord: ByteOrder = if t.pick(2u64) == 0u64 { .LsbFirst } else { .MsbFirst }
+    let w: X11Writer = X11Writer.new(ord)
+    let sw: SliceX11Writer = SliceX11Writer.new(ord)
+    let sbuf: [u8; 512] = [0u8; 512]
+
+    // Random CreateWindow value mask
+    let mask: u32 = t.pick(0x8000u64).to_u32()
+    let vcount: u64 = popcount_u32(mask)
+    let vals: Vec<u32> = Vec.with_capacity<u32>(vcount)
+    let i: u64 = 0u64
+    while i < vcount {
+        vals.push((t.pick(0xFFFFu64).to_u32() << 16u32) | t.pick(0xFFFFu64).to_u32())
+        i += 1u64
+    }
+    let wid: u32 = t.pick(0xFFFF_FFFFu64).to_u32()
+    let l1: u64 = w.write_create_window(
+        24u8, wid, 1u32, -5i16, 12i16, 320u16, 240u16, 1u16,
+        WINDOW_CLASS_INPUT_OUTPUT, 0x21u32, mask, vals.view_of(),
+    )?
+    assert sw.write_create_window(
+        mut sbuf, 24u8, wid, 1u32, -5i16, 12i16, 320u16, 240u16, 1u16,
+        WINDOW_CLASS_INPUT_OUTPUT, 0x21u32, mask, vals.view_of(),
+    )? == l1
+
+    // Random InternAtom
+    let alen: u64 = t.pick(25u64)
+    let aname: Vec<u8> = Vec.with_capacity<u8>(alen)
+    let ai: u64 = 0u64
+    while ai < alen {
+        aname.push((65u64 + t.pick(26u64)).to_u8())
+        ai += 1u64
+    }
+    let only_if: bool = t.pick(2u64) == 1u64
+    let l2: u64 = w.write_intern_atom(only_if, aname.view_of())?
+    assert sw.write_intern_atom(mut sbuf, only_if, aname.view_of())? == l2
+
+    // Random ChangeProperty (format 8, 16, or 32)
+    let fmt_idx: u64 = t.pick(3u64)
+    let fmt: u8 = if fmt_idx == 0u64 { 8u8 } else if fmt_idx == 1u64 { 16u8 } else { 32u8 }
+    let elem_bytes: u64 = (fmt / 8u8).to_u64()
+    let elems: u64 = t.pick(12u64)
+    let pdata: Vec<u8> = Vec.with_capacity<u8>(elems * elem_bytes)
+    let pi: u64 = 0u64
+    while pi < elems * elem_bytes {
+        pdata.push(t.pick(256u64).to_u8())
+        pi += 1u64
+    }
+    let l3: u64 = w.write_change_property(
+        PROP_MODE_REPLACE, wid, 39u32, 31u32, fmt, pdata.view_of(),
+    )?
+    assert sw.write_change_property(
+        mut sbuf, PROP_MODE_REPLACE, wid, 39u32, 31u32, fmt, pdata.view_of(),
+    )? == l3
+
+    assert slice_eq(w.as_bytes(), sbuf[0u64..sw.len()])
+    assert (w.len() & 3u64) == 0u64
+
+    let rv1: RequestView = RequestView.parse(w.as_bytes(), ord, false)?
+    let .CreateWindow(cw) = rv1 else { assert false; return }
+    assert cw.wid == wid && cw.value_mask == mask && cw.wire_len == l1
+
+    let rv2: RequestView = RequestView.parse(w.as_bytes()[l1..w.len()], ord, false)?
+    let .InternAtom(ia) = rv2 else { assert false; return }
+    assert ia.only_if_exists == only_if && slice_eq(ia.name, aname.view_of()) && ia.wire_len == l2
+
+    let rv3: RequestView = RequestView.parse(w.as_bytes()[l1 + l2..w.len()], ord, false)?
+    let .ChangeProperty(cp) = rv3 else { assert false; return }
+    assert cp.format == fmt && cp.data_len == elems.to_u32() && slice_eq(cp.data, pdata.view_of())
+}
+
+test "prop_xauth_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n_entries: u64 = 1u64 + t.pick(5u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let expected_fam0: u16 = 0u16
+    let i: u64 = 0u64
+    while i < n_entries {
+        let fam: u16 = t.pick(65536u64).to_u16()
+        if i == 0u64 { expected_fam0 = fam }
+        let al: u64 = t.pick(12u64)
+        let nl: u64 = t.pick(4u64)
+        let pl: u64 = t.pick(18u64)
+        let dl: u64 = t.pick(16u64)
+        let addr: Vec<u8> = Vec.with_capacity<u8>(al)
+        let num: Vec<u8> = Vec.with_capacity<u8>(nl)
+        let pname: Vec<u8> = Vec.with_capacity<u8>(pl)
+        let pdata: Vec<u8> = Vec.with_capacity<u8>(dl)
+        let k: u64 = 0u64
+        while k < al { addr.push(t.pick(256u64).to_u8()); k += 1u64 }
+        k = 0u64
+        while k < nl { num.push(t.pick(256u64).to_u8()); k += 1u64 }
+        k = 0u64
+        while k < pl { pname.push(t.pick(256u64).to_u8()); k += 1u64 }
+        k = 0u64
+        while k < dl { pdata.push(t.pick(256u64).to_u8()); k += 1u64 }
+        let _ = write_auth_entry(
+            mut b, fam, addr.view_of(), num.view_of(), pname.view_of(), pdata.view_of(),
+        )?
+        i += 1u64
+    }
+    let it: AuthEntryIter = AuthEntryIter.new(b.view_of())
+    let seen: u64 = 0u64
+    loop {
+        let .Some(e) = it.next()? else { break }
+        if seen == 0u64 { assert e.family == expected_fam0 }
+        seen += 1u64
+    }
+    assert seen == n_entries
+    assert it.offset() == b.len()
+}
+
+test "fuzz_zero_trap_all_parsers" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(140u64)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        raw.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let buf: [u8] = raw.view_of()
+    let ord: ByteOrder = if t.pick(2u64) == 0u64 { .LsbFirst } else { .MsbFirst }
+
+    let _: Result<u64, WireError> = try { let _ = SetupRequestView.parse(buf)?; 1u64 }
+    let _: Result<u64, WireError> = try {
+        let resp: SetupResponse = SetupResponse.parse(buf, ord)?
+        if resp is .Success(sv) {
+            let fit: FormatIter = sv.pixmap_formats()
+            loop { let .Some(_) = fit.next() else { break } }
+            let sit: ScreenIter = sv.roots()
+            loop {
+                let .Some(scr) = sit.next() else { break }
+                let dit: DepthIter = scr.depths()
+                loop {
+                    let .Some(dep) = dit.next() else { break }
+                    let vit: VisualTypeIter = dep.visuals()
+                    loop { let .Some(_) = vit.next() else { break } }
+                }
+            }
+        }
+        1u64
+    }
+
+    let _: Result<u64, WireError> = try { let _ = ErrorView.parse(buf, ord)?; 1u64 }
+    let _: Result<u64, WireError> = try { let _ = EventView.parse(buf, ord)?; 1u64 }
+    let _: Result<u64, WireError> = try { let _ = ServerPacket.parse(buf, ord)?; 1u64 }
+    let _: Result<u64, WireError> = try { let _ = ReplyHeaderView.parse(buf, ord)?; 1u64 }
+    let _: Result<u64, WireError> = try { let _ = GetWindowAttributesReply.parse(buf, ord)?; 1u64 }
+    let _: Result<u64, WireError> = try { let _ = GetGeometryReply.parse(buf, ord)?; 1u64 }
+    let _: Result<u64, WireError> = try { let _ = QueryTreeReply.parse(buf, ord)?; 1u64 }
+    let _: Result<u64, WireError> = try { let _ = GetPropertyReply.parse(buf, ord)?; 1u64 }
+    let _: Result<u64, WireError> = try { let _ = InternAtomReply.parse(buf, ord)?; 1u64 }
+    let _: Result<u64, WireError> = try { let _ = GetAtomNameReply.parse(buf, ord)?; 1u64 }
+    let _: Result<u64, WireError> = try { let _ = QueryPointerReply.parse(buf, ord)?; 1u64 }
+    let _: Result<u64, WireError> = try { let _ = ListExtensionsReply.parse(buf, ord)?; 1u64 }
+    let _: Result<u64, WireError> = try { let _ = QueryExtensionReply.parse(buf, ord)?; 1u64 }
+    let _: Result<u64, WireError> = try { let _ = GetKeyboardMappingReply.parse(buf, ord)?; 1u64 }
+    let _: Result<u64, WireError> = try { let _ = RequestView.parse(buf, ord, false)?; 1u64 }
+    let _: Result<u64, WireError> = try { let _ = RequestView.parse(buf, ord, true)?; 1u64 }
+    let _: Result<u64, WireError> = try {
+        let ait: AuthEntryIter = AuthEntryIter.new(buf)
+        loop { let .Some(_) = ait.next()? else { break } }
+        1u64
+    }
+}

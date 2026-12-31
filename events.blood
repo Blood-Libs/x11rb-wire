@@ -1,0 +1,1068 @@
+/// Zero-allocation X11 Server Error (`0`), Core Events (`2..=34` with `0x80` `send_event`
+/// bit), variable-length `GeGenericEvent` (`35`), and unified `ServerPacket` framing.
+///
+/// Every event struct and `EventView` is `@derive(Copy)` and decodes directly over `[u8]`
+/// with 0 heap allocations in both `LsbFirst` and `MsbFirst` byte orders.
+namespace x11rb_wire
+
+// ---------------------------------------------------------------------------
+// Packet Framing & Helpers
+// ---------------------------------------------------------------------------
+
+/// Extract the canonical 7-bit event/packet opcode from a raw `response_type` byte.
+@inline(always)
+pub fn event_code_of(raw_response_type: u8) -> u8 {
+    raw_response_type & EVENT_CODE_MASK
+}
+
+/// True if the `0x80` (`SendEvent`) bit is set on `raw_response_type`.
+@inline(always)
+pub fn is_send_event(raw_response_type: u8) -> bool {
+    (raw_response_type & SEND_EVENT_MASK) != 0u8
+}
+
+/// Compute total wire byte length of an X11 server packet from its first 32 bytes.
+///
+/// - Replies (`response_type == 1`) and `GeGenericEvent` (`(response_type & 0x7F) == 35`)
+///   have wire length `32 + 4 * length_words` (where `length_words` is `u32` at offset `4..8`).
+/// - Errors (`0`) and all standard core/extension events are fixed at `32` bytes.
+@inline(always)
+pub fn packet_wire_len(prefix32: [u8], order: ByteOrder) -> u64 fails { WireError } {
+    require_len(prefix32, MIN_PACKET_LEN)?
+    let raw_rt: u8 = prefix32[0u64]
+    if raw_rt == RESPONSE_REPLY || event_code_of(raw_rt) == EVENT_GE_GENERIC {
+        let len_words: u64 = load_u32(prefix32, 4u64, order).to_u64()
+        let extra: u64 = checked_mul_u64(len_words, 4u64)?
+        checked_add_u64(MIN_PACKET_LEN, extra)?
+    } else {
+        MIN_PACKET_LEN
+    }
+}
+
+// ---------------------------------------------------------------------------
+// X11 Error (`response_type == 0`, 32 bytes)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation parsed X11 Error packet (32 bytes, `response_type == 0`).
+@derive(Copy, Eq, Show)
+pub struct ErrorView {
+    /// Raw wire error code (`1..=17` core, or extension-defined `128..=255`).
+    pub error_code: u8
+    /// Symbolic core error kind (`ErrorKind.from_code(error_code)`).
+    pub error_kind: ErrorKind
+    /// Sequence number of the request that triggered this error.
+    pub sequence: u16
+    /// Offending resource ID, atom, or value from the failing request.
+    pub bad_value: u32
+    /// Minor opcode of the failing request (0 for core requests).
+    pub minor_opcode: u16
+    /// Major opcode of the failing request.
+    pub major_opcode: u8
+}
+
+/// Parse a 32-byte X11 Error packet (`response_type == 0`) from `buf`.
+pub fn ErrorView.parse(buf: [u8], order: ByteOrder) -> ErrorView fails { WireError } {
+    require_len(buf, MIN_PACKET_LEN)?
+    let rt: u8 = buf[0u64]
+    if rt != RESPONSE_ERROR {
+        fail .InvalidResponseType { expected: RESPONSE_ERROR, found: rt }
+    }
+    let error_code: u8 = buf[1u64]
+    ErrorView {
+        error_code,
+        error_kind: ErrorKind.from_code(error_code),
+        sequence: load_u16(buf, 2u64, order),
+        bad_value: load_u32(buf, 4u64, order),
+        minor_opcode: load_u16(buf, 8u64, order),
+        major_opcode: buf[10u64],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core 32-Byte X11 Event Structs (`2..=34`)
+// ---------------------------------------------------------------------------
+
+/// `KeyPress` (2) / `KeyRelease` (3) event.
+@derive(Copy, Eq, Show)
+pub struct KeyEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub detail: u8
+    pub sequence: u16
+    pub time: u32
+    pub root: u32
+    pub event: u32
+    pub child: u32
+    pub root_x: i16
+    pub root_y: i16
+    pub event_x: i16
+    pub event_y: i16
+    pub state: u16
+    pub same_screen: bool
+}
+
+/// `ButtonPress` (4) / `ButtonRelease` (5) event.
+@derive(Copy, Eq, Show)
+pub struct ButtonEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub detail: u8
+    pub sequence: u16
+    pub time: u32
+    pub root: u32
+    pub event: u32
+    pub child: u32
+    pub root_x: i16
+    pub root_y: i16
+    pub event_x: i16
+    pub event_y: i16
+    pub state: u16
+    pub same_screen: bool
+}
+
+/// `MotionNotify` (6) event.
+@derive(Copy, Eq, Show)
+pub struct MotionNotifyEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub detail: u8
+    pub sequence: u16
+    pub time: u32
+    pub root: u32
+    pub event: u32
+    pub child: u32
+    pub root_x: i16
+    pub root_y: i16
+    pub event_x: i16
+    pub event_y: i16
+    pub state: u16
+    pub same_screen: bool
+}
+
+/// `EnterNotify` (7) / `LeaveNotify` (8) crossing event.
+@derive(Copy, Eq, Show)
+pub struct CrossingEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub detail: u8
+    pub sequence: u16
+    pub time: u32
+    pub root: u32
+    pub event: u32
+    pub child: u32
+    pub root_x: i16
+    pub root_y: i16
+    pub event_x: i16
+    pub event_y: i16
+    pub state: u16
+    pub mode: u8
+    pub same_screen_focus: u8
+}
+
+/// `FocusIn` (9) / `FocusOut` (10) event.
+@derive(Copy, Eq, Show)
+pub struct FocusEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub detail: u8
+    pub sequence: u16
+    pub event: u32
+    pub mode: u8
+}
+
+/// `KeymapNotify` (11) event — carries 31 key-state bitmap bytes and no sequence number.
+@derive(Copy, Eq, Show)
+pub struct KeymapNotifyEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub keys: [u8; 31]
+}
+
+/// `Expose` (12) event.
+@derive(Copy, Eq, Show)
+pub struct ExposeEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub window: u32
+    pub x: u16
+    pub y: u16
+    pub width: u16
+    pub height: u16
+    pub count: u16
+}
+
+/// `GraphicsExposure` (13) event.
+@derive(Copy, Eq, Show)
+pub struct GraphicsExposureEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub drawable: u32
+    pub x: u16
+    pub y: u16
+    pub width: u16
+    pub height: u16
+    pub minor_opcode: u16
+    pub count: u16
+    pub major_opcode: u8
+}
+
+/// `NoExposure` (14) event.
+@derive(Copy, Eq, Show)
+pub struct NoExposureEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub drawable: u32
+    pub minor_opcode: u16
+    pub major_opcode: u8
+}
+
+/// `VisibilityNotify` (15) event.
+@derive(Copy, Eq, Show)
+pub struct VisibilityNotifyEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub window: u32
+    pub state: u8
+}
+
+/// `CreateNotify` (16) event.
+@derive(Copy, Eq, Show)
+pub struct CreateNotifyEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub parent: u32
+    pub window: u32
+    pub x: i16
+    pub y: i16
+    pub width: u16
+    pub height: u16
+    pub border_width: u16
+    pub override_redirect: bool
+}
+
+/// `DestroyNotify` (17) event.
+@derive(Copy, Eq, Show)
+pub struct DestroyNotifyEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub event: u32
+    pub window: u32
+}
+
+/// `UnmapNotify` (18) event.
+@derive(Copy, Eq, Show)
+pub struct UnmapNotifyEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub event: u32
+    pub window: u32
+    pub from_configure: bool
+}
+
+/// `MapNotify` (19) event.
+@derive(Copy, Eq, Show)
+pub struct MapNotifyEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub event: u32
+    pub window: u32
+    pub override_redirect: bool
+}
+
+/// `MapRequest` (20) event.
+@derive(Copy, Eq, Show)
+pub struct MapRequestEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub parent: u32
+    pub window: u32
+}
+
+/// `ReparentNotify` (21) event.
+@derive(Copy, Eq, Show)
+pub struct ReparentNotifyEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub event: u32
+    pub window: u32
+    pub parent: u32
+    pub x: i16
+    pub y: i16
+    pub override_redirect: bool
+}
+
+/// `ConfigureNotify` (22) event.
+@derive(Copy, Eq, Show)
+pub struct ConfigureNotifyEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub event: u32
+    pub window: u32
+    pub above_sibling: u32
+    pub x: i16
+    pub y: i16
+    pub width: u16
+    pub height: u16
+    pub border_width: u16
+    pub override_redirect: bool
+}
+
+/// `ConfigureRequest` (23) event.
+@derive(Copy, Eq, Show)
+pub struct ConfigureRequestEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub stack_mode: u8
+    pub sequence: u16
+    pub parent: u32
+    pub window: u32
+    pub sibling: u32
+    pub x: i16
+    pub y: i16
+    pub width: u16
+    pub height: u16
+    pub border_width: u16
+    pub value_mask: u16
+}
+
+/// `GravityNotify` (24) event.
+@derive(Copy, Eq, Show)
+pub struct GravityNotifyEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub event: u32
+    pub window: u32
+    pub x: i16
+    pub y: i16
+}
+
+/// `ResizeRequest` (25) event.
+@derive(Copy, Eq, Show)
+pub struct ResizeRequestEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub window: u32
+    pub width: u16
+    pub height: u16
+}
+
+/// `CirculateNotify` (26) / `CirculateRequest` (27) event.
+@derive(Copy, Eq, Show)
+pub struct CirculateEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub event: u32
+    pub window: u32
+    pub place: u8
+}
+
+/// `PropertyNotify` (28) event.
+@derive(Copy, Eq, Show)
+pub struct PropertyNotifyEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub window: u32
+    pub atom: u32
+    pub time: u32
+    pub state: u8
+}
+
+/// `SelectionClear` (29) event.
+@derive(Copy, Eq, Show)
+pub struct SelectionClearEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub time: u32
+    pub owner: u32
+    pub selection: u32
+}
+
+/// `SelectionRequest` (30) event.
+@derive(Copy, Eq, Show)
+pub struct SelectionRequestEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub time: u32
+    pub owner: u32
+    pub requestor: u32
+    pub selection: u32
+    pub target: u32
+    pub property: u32
+}
+
+/// `SelectionNotify` (31) event.
+@derive(Copy, Eq, Show)
+pub struct SelectionNotifyEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub time: u32
+    pub requestor: u32
+    pub selection: u32
+    pub target: u32
+    pub property: u32
+}
+
+/// `ColormapNotify` (32) event.
+@derive(Copy, Eq, Show)
+pub struct ColormapNotifyEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub window: u32
+    pub colormap: u32
+    pub is_new: bool
+    pub state: u8
+}
+
+/// 20-byte `ClientMessage` union supporting 8-, 16-, and 32-bit element views.
+@derive(Copy, Eq, Show)
+pub struct ClientMessageData {
+    pub raw: [u8; 20]
+    pub byte_order: ByteOrder
+}
+
+/// Interpreted `ClientMessage` payload union selected by `format` (`8`, `16`, or `32`).
+@derive(Copy, Eq, Show)
+pub enum ClientMessagePayload {
+    Data8([u8; 20])
+    Data16([u16; 10])
+    Data32([u32; 5])
+}
+
+/// View the 20-byte `ClientMessageData` as 20 `u8` values.
+@inline(always)
+pub fn ClientMessageData.as_data8(d: ClientMessageData) -> [u8; 20] {
+    d.raw
+}
+
+/// Decode the 20-byte `ClientMessageData` as 10 `u16` values in the connection byte order.
+pub fn ClientMessageData.as_data16(d: ClientMessageData) -> [u16; 10] {
+    let out: [u16; 10] = [0u16; 10]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        out[i] = load_u16(d.raw, i * 2u64, d.byte_order)
+        i += 1u64
+    }
+    out
+}
+
+/// Decode the 20-byte `ClientMessageData` as 5 `u32` values in the connection byte order.
+pub fn ClientMessageData.as_data32(d: ClientMessageData) -> [u32; 5] {
+    let out: [u32; 5] = [0u32; 5]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        out[i] = load_u32(d.raw, i * 4u64, d.byte_order)
+        i += 1u64
+    }
+    out
+}
+
+/// `ClientMessage` (33) event with 8/16/32-bit `ClientMessageData` union.
+@derive(Copy, Eq, Show)
+pub struct ClientMessageEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub format: u8
+    pub sequence: u16
+    pub window: u32
+    pub type_atom: u32
+    pub data: ClientMessageData
+}
+
+/// Decode `ClientMessageEvent.data` according to `format` (`8`, `16`, or `32`).
+pub fn ClientMessageEvent.payload(e: ClientMessageEvent) -> ClientMessagePayload fails { WireError } {
+    if e.format == 8u8 {
+        .Data8(e.data.as_data8())
+    } else if e.format == 16u8 {
+        .Data16(e.data.as_data16())
+    } else if e.format == 32u8 {
+        .Data32(e.data.as_data32())
+    } else {
+        fail .InvalidClientMessageFormat { format: e.format }
+    }
+}
+
+/// `MappingNotify` (34) event.
+@derive(Copy, Eq, Show)
+pub struct MappingNotifyEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub sequence: u16
+    pub request: u8
+    pub first_keycode: u8
+    pub count: u8
+}
+
+/// Variable-length `GeGenericEvent` (35, Generic Event Extension): `32 + 4 * length_words` bytes.
+@derive(Copy)
+pub struct GeGenericEvent {
+    pub raw_response_type: u8
+    pub send_event: bool
+    pub extension: u8
+    pub sequence: u16
+    pub length_words: u32
+    pub event_type: u16
+    /// Bytes `10..32` inside the 32-byte event header.
+    pub header_tail: [u8]
+    /// Trailing extension payload bytes `32..32 + 4 * length_words`.
+    pub extra_data: [u8]
+    /// Total wire length in bytes (`32 + 4 * length_words`).
+    pub wire_len: u64
+}
+
+// ---------------------------------------------------------------------------
+// Unified EventView & ServerPacket Dispatch
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation parsed view of all X11 core events (`2..=34`) plus `GeGenericEvent` (`35`).
+@derive(Copy)
+pub enum EventView {
+    KeyPress(KeyEvent)
+    KeyRelease(KeyEvent)
+    ButtonPress(ButtonEvent)
+    ButtonRelease(ButtonEvent)
+    MotionNotify(MotionNotifyEvent)
+    EnterNotify(CrossingEvent)
+    LeaveNotify(CrossingEvent)
+    FocusIn(FocusEvent)
+    FocusOut(FocusEvent)
+    KeymapNotify(KeymapNotifyEvent)
+    Expose(ExposeEvent)
+    GraphicsExposure(GraphicsExposureEvent)
+    NoExposure(NoExposureEvent)
+    VisibilityNotify(VisibilityNotifyEvent)
+    CreateNotify(CreateNotifyEvent)
+    DestroyNotify(DestroyNotifyEvent)
+    UnmapNotify(UnmapNotifyEvent)
+    MapNotify(MapNotifyEvent)
+    MapRequest(MapRequestEvent)
+    ReparentNotify(ReparentNotifyEvent)
+    ConfigureNotify(ConfigureNotifyEvent)
+    ConfigureRequest(ConfigureRequestEvent)
+    GravityNotify(GravityNotifyEvent)
+    ResizeRequest(ResizeRequestEvent)
+    CirculateNotify(CirculateEvent)
+    CirculateRequest(CirculateEvent)
+    PropertyNotify(PropertyNotifyEvent)
+    SelectionClear(SelectionClearEvent)
+    SelectionRequest(SelectionRequestEvent)
+    SelectionNotify(SelectionNotifyEvent)
+    ColormapNotify(ColormapNotifyEvent)
+    ClientMessage(ClientMessageEvent)
+    MappingNotify(MappingNotifyEvent)
+    GeGeneric(GeGenericEvent)
+}
+
+/// Return the raw wire `response_type` byte (including the `0x80` `send_event` bit).
+pub fn EventView.raw_response_type(ev: EventView) -> u8 {
+    match ev {
+        .KeyPress(e) | .KeyRelease(e) => e.raw_response_type,
+        .ButtonPress(e) | .ButtonRelease(e) => e.raw_response_type,
+        .MotionNotify(e) => e.raw_response_type,
+        .EnterNotify(e) | .LeaveNotify(e) => e.raw_response_type,
+        .FocusIn(e) | .FocusOut(e) => e.raw_response_type,
+        .KeymapNotify(e) => e.raw_response_type,
+        .Expose(e) => e.raw_response_type,
+        .GraphicsExposure(e) => e.raw_response_type,
+        .NoExposure(e) => e.raw_response_type,
+        .VisibilityNotify(e) => e.raw_response_type,
+        .CreateNotify(e) => e.raw_response_type,
+        .DestroyNotify(e) => e.raw_response_type,
+        .UnmapNotify(e) => e.raw_response_type,
+        .MapNotify(e) => e.raw_response_type,
+        .MapRequest(e) => e.raw_response_type,
+        .ReparentNotify(e) => e.raw_response_type,
+        .ConfigureNotify(e) => e.raw_response_type,
+        .ConfigureRequest(e) => e.raw_response_type,
+        .GravityNotify(e) => e.raw_response_type,
+        .ResizeRequest(e) => e.raw_response_type,
+        .CirculateNotify(e) | .CirculateRequest(e) => e.raw_response_type,
+        .PropertyNotify(e) => e.raw_response_type,
+        .SelectionClear(e) => e.raw_response_type,
+        .SelectionRequest(e) => e.raw_response_type,
+        .SelectionNotify(e) => e.raw_response_type,
+        .ColormapNotify(e) => e.raw_response_type,
+        .ClientMessage(e) => e.raw_response_type,
+        .MappingNotify(e) => e.raw_response_type,
+        .GeGeneric(e) => e.raw_response_type,
+    }
+}
+
+/// Return the canonical 7-bit event opcode (`2..=35`).
+@inline(always)
+pub fn EventView.event_code(ev: EventView) -> u8 {
+    event_code_of(ev.raw_response_type())
+}
+
+/// Return `true` if this event was synthesized by another client via `SendEvent` (`0x80` bit).
+@inline(always)
+pub fn EventView.send_event(ev: EventView) -> bool {
+    is_send_event(ev.raw_response_type())
+}
+
+/// Wire byte length of this event (`32`, or `32 + 4 * length_words` for `GeGenericEvent`).
+@inline(always)
+pub fn EventView.wire_len(ev: EventView) -> u64 {
+    match ev {
+        .GeGeneric(e) => e.wire_len,
+        _ => MIN_PACKET_LEN,
+    }
+}
+
+/// Sequence number carried by this event, or `.None` for `KeymapNotify` (which has none).
+pub fn EventView.sequence(ev: EventView) -> Option<u16> {
+    match ev {
+        .KeyPress(e) | .KeyRelease(e) => .Some(e.sequence),
+        .ButtonPress(e) | .ButtonRelease(e) => .Some(e.sequence),
+        .MotionNotify(e) => .Some(e.sequence),
+        .EnterNotify(e) | .LeaveNotify(e) => .Some(e.sequence),
+        .FocusIn(e) | .FocusOut(e) => .Some(e.sequence),
+        .KeymapNotify(_) => .None,
+        .Expose(e) => .Some(e.sequence),
+        .GraphicsExposure(e) => .Some(e.sequence),
+        .NoExposure(e) => .Some(e.sequence),
+        .VisibilityNotify(e) => .Some(e.sequence),
+        .CreateNotify(e) => .Some(e.sequence),
+        .DestroyNotify(e) => .Some(e.sequence),
+        .UnmapNotify(e) => .Some(e.sequence),
+        .MapNotify(e) => .Some(e.sequence),
+        .MapRequest(e) => .Some(e.sequence),
+        .ReparentNotify(e) => .Some(e.sequence),
+        .ConfigureNotify(e) => .Some(e.sequence),
+        .ConfigureRequest(e) => .Some(e.sequence),
+        .GravityNotify(e) => .Some(e.sequence),
+        .ResizeRequest(e) => .Some(e.sequence),
+        .CirculateNotify(e) | .CirculateRequest(e) => .Some(e.sequence),
+        .PropertyNotify(e) => .Some(e.sequence),
+        .SelectionClear(e) => .Some(e.sequence),
+        .SelectionRequest(e) => .Some(e.sequence),
+        .SelectionNotify(e) => .Some(e.sequence),
+        .ColormapNotify(e) => .Some(e.sequence),
+        .ClientMessage(e) => .Some(e.sequence),
+        .MappingNotify(e) => .Some(e.sequence),
+        .GeGeneric(e) => .Some(e.sequence),
+    }
+}
+
+priv fn parse_key_event(buf: [u8], order: ByteOrder, raw_rt: u8, send_ev: bool) -> KeyEvent {
+    KeyEvent {
+        raw_response_type: raw_rt,
+        send_event: send_ev,
+        detail: buf[1u64],
+        sequence: load_u16(buf, 2u64, order),
+        time: load_u32(buf, 4u64, order),
+        root: load_u32(buf, 8u64, order),
+        event: load_u32(buf, 12u64, order),
+        child: load_u32(buf, 16u64, order),
+        root_x: load_i16(buf, 20u64, order),
+        root_y: load_i16(buf, 22u64, order),
+        event_x: load_i16(buf, 24u64, order),
+        event_y: load_i16(buf, 26u64, order),
+        state: load_u16(buf, 28u64, order),
+        same_screen: buf[30u64] != 0u8,
+    }
+}
+
+priv fn parse_button_event(buf: [u8], order: ByteOrder, raw_rt: u8, send_ev: bool) -> ButtonEvent {
+    ButtonEvent {
+        raw_response_type: raw_rt,
+        send_event: send_ev,
+        detail: buf[1u64],
+        sequence: load_u16(buf, 2u64, order),
+        time: load_u32(buf, 4u64, order),
+        root: load_u32(buf, 8u64, order),
+        event: load_u32(buf, 12u64, order),
+        child: load_u32(buf, 16u64, order),
+        root_x: load_i16(buf, 20u64, order),
+        root_y: load_i16(buf, 22u64, order),
+        event_x: load_i16(buf, 24u64, order),
+        event_y: load_i16(buf, 26u64, order),
+        state: load_u16(buf, 28u64, order),
+        same_screen: buf[30u64] != 0u8,
+    }
+}
+
+priv fn parse_crossing_event(buf: [u8], order: ByteOrder, raw_rt: u8, send_ev: bool) -> CrossingEvent {
+    CrossingEvent {
+        raw_response_type: raw_rt,
+        send_event: send_ev,
+        detail: buf[1u64],
+        sequence: load_u16(buf, 2u64, order),
+        time: load_u32(buf, 4u64, order),
+        root: load_u32(buf, 8u64, order),
+        event: load_u32(buf, 12u64, order),
+        child: load_u32(buf, 16u64, order),
+        root_x: load_i16(buf, 20u64, order),
+        root_y: load_i16(buf, 22u64, order),
+        event_x: load_i16(buf, 24u64, order),
+        event_y: load_i16(buf, 26u64, order),
+        state: load_u16(buf, 28u64, order),
+        mode: buf[30u64],
+        same_screen_focus: buf[31u64],
+    }
+}
+
+priv fn parse_focus_event(buf: [u8], order: ByteOrder, raw_rt: u8, send_ev: bool) -> FocusEvent {
+    FocusEvent {
+        raw_response_type: raw_rt,
+        send_event: send_ev,
+        detail: buf[1u64],
+        sequence: load_u16(buf, 2u64, order),
+        event: load_u32(buf, 4u64, order),
+        mode: buf[8u64],
+    }
+}
+
+priv fn parse_circulate_event(buf: [u8], order: ByteOrder, raw_rt: u8, send_ev: bool) -> CirculateEvent {
+    CirculateEvent {
+        raw_response_type: raw_rt,
+        send_event: send_ev,
+        sequence: load_u16(buf, 2u64, order),
+        event: load_u32(buf, 4u64, order),
+        window: load_u32(buf, 8u64, order),
+        place: buf[16u64],
+    }
+}
+
+/// Parse an X11 `GeGenericEvent` (opcode `35`, `32 + 4 * length_words` bytes) directly from `buf`.
+pub fn GeGenericEvent.parse(buf: [u8], order: ByteOrder) -> GeGenericEvent fails { WireError } {
+    require_len(buf, MIN_PACKET_LEN)?
+    let raw_rt: u8 = buf[0u64]
+    let code: u8 = event_code_of(raw_rt)
+    if code != EVENT_GE_GENERIC {
+        fail .InvalidEventCode { code }
+    }
+    let len_words: u32 = load_u32(buf, 4u64, order)
+    let extra_bytes: u64 = checked_mul_u64(len_words.to_u64(), 4u64)?
+    let total: u64 = checked_add_u64(MIN_PACKET_LEN, extra_bytes)?
+    require_len(buf, total)?
+    GeGenericEvent {
+        raw_response_type: raw_rt,
+        send_event: is_send_event(raw_rt),
+        extension: buf[1u64],
+        sequence: load_u16(buf, 2u64, order),
+        length_words: len_words,
+        event_type: load_u16(buf, 8u64, order),
+        header_tail: buf[10u64..MIN_PACKET_LEN],
+        extra_data: buf[MIN_PACKET_LEN..total],
+        wire_len: total,
+    }
+}
+
+/// Parse any core X11 event (`2..=34`) or `GeGenericEvent` (`35`) from `buf` (zero heap allocations).
+pub fn EventView.parse(buf: [u8], order: ByteOrder) -> EventView fails { WireError } {
+    require_len(buf, MIN_PACKET_LEN)?
+    let raw_rt: u8 = buf[0u64]
+    let code: u8 = event_code_of(raw_rt)
+    let send_ev: bool = is_send_event(raw_rt)
+
+    match code {
+        2u8 => .KeyPress(parse_key_event(buf, order, raw_rt, send_ev)),
+        3u8 => .KeyRelease(parse_key_event(buf, order, raw_rt, send_ev)),
+        4u8 => .ButtonPress(parse_button_event(buf, order, raw_rt, send_ev)),
+        5u8 => .ButtonRelease(parse_button_event(buf, order, raw_rt, send_ev)),
+        6u8 => .MotionNotify(MotionNotifyEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            detail: buf[1u64],
+            sequence: load_u16(buf, 2u64, order),
+            time: load_u32(buf, 4u64, order),
+            root: load_u32(buf, 8u64, order),
+            event: load_u32(buf, 12u64, order),
+            child: load_u32(buf, 16u64, order),
+            root_x: load_i16(buf, 20u64, order),
+            root_y: load_i16(buf, 22u64, order),
+            event_x: load_i16(buf, 24u64, order),
+            event_y: load_i16(buf, 26u64, order),
+            state: load_u16(buf, 28u64, order),
+            same_screen: buf[30u64] != 0u8,
+        }),
+        7u8 => .EnterNotify(parse_crossing_event(buf, order, raw_rt, send_ev)),
+        8u8 => .LeaveNotify(parse_crossing_event(buf, order, raw_rt, send_ev)),
+        9u8 => .FocusIn(parse_focus_event(buf, order, raw_rt, send_ev)),
+        10u8 => .FocusOut(parse_focus_event(buf, order, raw_rt, send_ev)),
+        11u8 => {
+            let keys: [u8; 31] = [0u8; 31]
+            let ki: u64 = 0u64
+            while ki < 31u64 {
+                keys[ki] = buf[ki + 1u64]
+                ki += 1u64
+            }
+            .KeymapNotify(KeymapNotifyEvent {
+                raw_response_type: raw_rt,
+                send_event: send_ev,
+                keys,
+            })
+        },
+        12u8 => .Expose(ExposeEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            window: load_u32(buf, 4u64, order),
+            x: load_u16(buf, 8u64, order),
+            y: load_u16(buf, 10u64, order),
+            width: load_u16(buf, 12u64, order),
+            height: load_u16(buf, 14u64, order),
+            count: load_u16(buf, 16u64, order),
+        }),
+        13u8 => .GraphicsExposure(GraphicsExposureEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            drawable: load_u32(buf, 4u64, order),
+            x: load_u16(buf, 8u64, order),
+            y: load_u16(buf, 10u64, order),
+            width: load_u16(buf, 12u64, order),
+            height: load_u16(buf, 14u64, order),
+            minor_opcode: load_u16(buf, 16u64, order),
+            count: load_u16(buf, 18u64, order),
+            major_opcode: buf[20u64],
+        }),
+        14u8 => .NoExposure(NoExposureEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            drawable: load_u32(buf, 4u64, order),
+            minor_opcode: load_u16(buf, 8u64, order),
+            major_opcode: buf[10u64],
+        }),
+        15u8 => .VisibilityNotify(VisibilityNotifyEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            window: load_u32(buf, 4u64, order),
+            state: buf[8u64],
+        }),
+        16u8 => .CreateNotify(CreateNotifyEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            parent: load_u32(buf, 4u64, order),
+            window: load_u32(buf, 8u64, order),
+            x: load_i16(buf, 12u64, order),
+            y: load_i16(buf, 14u64, order),
+            width: load_u16(buf, 16u64, order),
+            height: load_u16(buf, 18u64, order),
+            border_width: load_u16(buf, 20u64, order),
+            override_redirect: buf[22u64] != 0u8,
+        }),
+        17u8 => .DestroyNotify(DestroyNotifyEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            event: load_u32(buf, 4u64, order),
+            window: load_u32(buf, 8u64, order),
+        }),
+        18u8 => .UnmapNotify(UnmapNotifyEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            event: load_u32(buf, 4u64, order),
+            window: load_u32(buf, 8u64, order),
+            from_configure: buf[12u64] != 0u8,
+        }),
+        19u8 => .MapNotify(MapNotifyEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            event: load_u32(buf, 4u64, order),
+            window: load_u32(buf, 8u64, order),
+            override_redirect: buf[12u64] != 0u8,
+        }),
+        20u8 => .MapRequest(MapRequestEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            parent: load_u32(buf, 4u64, order),
+            window: load_u32(buf, 8u64, order),
+        }),
+        21u8 => .ReparentNotify(ReparentNotifyEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            event: load_u32(buf, 4u64, order),
+            window: load_u32(buf, 8u64, order),
+            parent: load_u32(buf, 12u64, order),
+            x: load_i16(buf, 16u64, order),
+            y: load_i16(buf, 18u64, order),
+            override_redirect: buf[20u64] != 0u8,
+        }),
+        22u8 => .ConfigureNotify(ConfigureNotifyEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            event: load_u32(buf, 4u64, order),
+            window: load_u32(buf, 8u64, order),
+            above_sibling: load_u32(buf, 12u64, order),
+            x: load_i16(buf, 16u64, order),
+            y: load_i16(buf, 18u64, order),
+            width: load_u16(buf, 20u64, order),
+            height: load_u16(buf, 22u64, order),
+            border_width: load_u16(buf, 24u64, order),
+            override_redirect: buf[26u64] != 0u8,
+        }),
+        23u8 => .ConfigureRequest(ConfigureRequestEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            stack_mode: buf[1u64],
+            sequence: load_u16(buf, 2u64, order),
+            parent: load_u32(buf, 4u64, order),
+            window: load_u32(buf, 8u64, order),
+            sibling: load_u32(buf, 12u64, order),
+            x: load_i16(buf, 16u64, order),
+            y: load_i16(buf, 18u64, order),
+            width: load_u16(buf, 20u64, order),
+            height: load_u16(buf, 22u64, order),
+            border_width: load_u16(buf, 24u64, order),
+            value_mask: load_u16(buf, 26u64, order),
+        }),
+        24u8 => .GravityNotify(GravityNotifyEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            event: load_u32(buf, 4u64, order),
+            window: load_u32(buf, 8u64, order),
+            x: load_i16(buf, 12u64, order),
+            y: load_i16(buf, 14u64, order),
+        }),
+        25u8 => .ResizeRequest(ResizeRequestEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            window: load_u32(buf, 4u64, order),
+            width: load_u16(buf, 8u64, order),
+            height: load_u16(buf, 10u64, order),
+        }),
+        26u8 => .CirculateNotify(parse_circulate_event(buf, order, raw_rt, send_ev)),
+        27u8 => .CirculateRequest(parse_circulate_event(buf, order, raw_rt, send_ev)),
+        28u8 => .PropertyNotify(PropertyNotifyEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            window: load_u32(buf, 4u64, order),
+            atom: load_u32(buf, 8u64, order),
+            time: load_u32(buf, 12u64, order),
+            state: buf[16u64],
+        }),
+        29u8 => .SelectionClear(SelectionClearEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            time: load_u32(buf, 4u64, order),
+            owner: load_u32(buf, 8u64, order),
+            selection: load_u32(buf, 12u64, order),
+        }),
+        30u8 => .SelectionRequest(SelectionRequestEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            time: load_u32(buf, 4u64, order),
+            owner: load_u32(buf, 8u64, order),
+            requestor: load_u32(buf, 12u64, order),
+            selection: load_u32(buf, 16u64, order),
+            target: load_u32(buf, 20u64, order),
+            property: load_u32(buf, 24u64, order),
+        }),
+        31u8 => .SelectionNotify(SelectionNotifyEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            time: load_u32(buf, 4u64, order),
+            requestor: load_u32(buf, 8u64, order),
+            selection: load_u32(buf, 12u64, order),
+            target: load_u32(buf, 16u64, order),
+            property: load_u32(buf, 20u64, order),
+        }),
+        32u8 => .ColormapNotify(ColormapNotifyEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            window: load_u32(buf, 4u64, order),
+            colormap: load_u32(buf, 8u64, order),
+            is_new: buf[12u64] != 0u8,
+            state: buf[13u64],
+        }),
+        33u8 => {
+            let raw_data: [u8; 20] = [0u8; 20]
+            let di: u64 = 0u64
+            while di < 20u64 {
+                raw_data[di] = buf[di + 12u64]
+                di += 1u64
+            }
+            .ClientMessage(ClientMessageEvent {
+                raw_response_type: raw_rt,
+                send_event: send_ev,
+                format: buf[1u64],
+                sequence: load_u16(buf, 2u64, order),
+                window: load_u32(buf, 4u64, order),
+                type_atom: load_u32(buf, 8u64, order),
+                data: ClientMessageData { raw: raw_data, byte_order: order },
+            })
+        },
+        34u8 => .MappingNotify(MappingNotifyEvent {
+            raw_response_type: raw_rt,
+            send_event: send_ev,
+            sequence: load_u16(buf, 2u64, order),
+            request: buf[4u64],
+            first_keycode: buf[5u64],
+            count: buf[6u64],
+        }),
+        35u8 => .GeGeneric(GeGenericEvent.parse(buf, order)?),
+        _ => fail .InvalidEventCode { code },
+    }
+}
+
+/// Top-level server-to-client packet classification (`Error`, `Reply`, core `Event`, or `ExtensionEvent`).
+@derive(Copy)
+pub enum ServerPacket {
+    Error(ErrorView)
+    Reply(ReplyHeaderView)
+    Event(EventView)
+    /// Unrecognized extension event (`code >= 64` or unknown opcode in `36..=127`), fixed 32 bytes.
+    ExtensionEvent {
+        pub raw_response_type: u8
+        pub send_event: bool
+        pub event_code: u8
+        pub data: [u8]
+    }
+}
+
+/// Parse any server-to-client X11 packet (Error `0`, Reply `1`, core Event `2..=35`, or extension event).
+pub fn ServerPacket.parse(buf: [u8], order: ByteOrder) -> ServerPacket fails { WireError } {
+    require_len(buf, MIN_PACKET_LEN)?
+    let raw_rt: u8 = buf[0u64]
+    if raw_rt == RESPONSE_ERROR {
+        return .Error(ErrorView.parse(buf, order)?)
+    }
+    if raw_rt == RESPONSE_REPLY {
+        return .Reply(ReplyHeaderView.parse(buf, order)?)
+    }
+    let code: u8 = event_code_of(raw_rt)
+    if code >= EVENT_KEY_PRESS && code <= EVENT_GE_GENERIC {
+        return .Event(EventView.parse(buf, order)?)
+    }
+    .ExtensionEvent {
+        raw_response_type: raw_rt,
+        send_event: is_send_event(raw_rt),
+        event_code: code,
+        data: buf[0u64..MIN_PACKET_LEN],
+    }
+}

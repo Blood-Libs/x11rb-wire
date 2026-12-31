@@ -1,0 +1,613 @@
+/// Unit tests for X11 Replies (`replies.blood`), Request Views (`requests.blood`),
+/// `X11Writer` & `SliceX11Writer` (`writer.blood`), and `.Xauthority` (`xauth.blood`).
+namespace x11rb_wire
+
+test "replies_fixed_and_variable_lsb_and_msb" {
+    let orders: [ByteOrder; 2] = [.LsbFirst, .MsbFirst]
+    let oi: u64 = 0u64
+    while oi < 2u64 {
+        let ord: ByteOrder = orders[oi]
+
+        // 1. GetWindowAttributesReply (44 bytes, length=3)
+        let gwa: [u8; 44] = [0u8; 44]
+        gwa[0u64] = RESPONSE_REPLY
+        gwa[1u64] = 2u8 // backing_store = Always
+        store_u16(mut gwa, 2u64, 101u16, ord)
+        store_u32(mut gwa, 4u64, 3u32, ord)
+        store_u32(mut gwa, 8u64, 0x21u32, ord) // visual
+        store_u16(mut gwa, 12u64, WINDOW_CLASS_INPUT_OUTPUT, ord)
+        gwa[14u64] = 1u8 // bit_gravity
+        gwa[15u64] = 5u8 // win_gravity
+        store_u32(mut gwa, 16u64, 0xFFFF_FFFFu32, ord)
+        store_u32(mut gwa, 20u64, 0x0011_2233u32, ord)
+        gwa[24u64] = 1u8 // save_under
+        gwa[25u64] = 1u8 // map_is_installed
+        gwa[26u64] = MAP_STATE_VIEWABLE
+        gwa[27u64] = 0u8 // override_redirect
+        store_u32(mut gwa, 28u64, 0x20u32, ord)
+        store_u32(mut gwa, 32u64, EVENT_MASK_EXPOSURE, ord)
+        store_u32(mut gwa, 36u64, EVENT_MASK_KEY_PRESS, ord)
+        store_u16(mut gwa, 40u64, 0x000Fu16, ord)
+        let r_gwa: GetWindowAttributesReply = GetWindowAttributesReply.parse(gwa, ord)?
+        assert r_gwa.backing_store == 2u8
+        assert r_gwa.sequence == 101u16
+        assert r_gwa.visual == 0x21u32
+        assert r_gwa.class == WINDOW_CLASS_INPUT_OUTPUT
+        assert r_gwa.save_under
+        assert r_gwa.map_is_installed
+        assert r_gwa.map_state == MAP_STATE_VIEWABLE
+        assert !r_gwa.override_redirect
+        assert r_gwa.do_not_propagate_mask == 0x000Fu16
+
+        // 2. GetGeometryReply (32 bytes)
+        let gg: [u8; 32] = [0u8; 32]
+        gg[0u64] = RESPONSE_REPLY
+        gg[1u64] = 24u8
+        store_u16(mut gg, 2u64, 102u16, ord)
+        store_u32(mut gg, 4u64, 0u32, ord)
+        store_u32(mut gg, 8u64, 0x0100u32, ord)
+        store_u16(mut gg, 12u64, (-50i16).to_u16(), ord)
+        store_u16(mut gg, 14u64, 75u16, ord)
+        store_u16(mut gg, 16u64, 1280u16, ord)
+        store_u16(mut gg, 18u64, 720u16, ord)
+        store_u16(mut gg, 20u64, 2u16, ord)
+        let r_gg: GetGeometryReply = GetGeometryReply.parse(gg, ord)?
+        assert r_gg.depth == 24u8
+        assert r_gg.x == -50i16
+        assert r_gg.y == 75i16
+        assert r_gg.width == 1280u16
+        assert r_gg.height == 720u16
+        assert r_gg.border_width == 2u16
+
+        // 3. QueryTreeReply (32 + 12 = 44 bytes, 3 children)
+        let qt: [u8; 44] = [0u8; 44]
+        qt[0u64] = RESPONSE_REPLY
+        store_u16(mut qt, 2u64, 103u16, ord)
+        store_u32(mut qt, 4u64, 3u32, ord)
+        store_u32(mut qt, 8u64, 0x10u32, ord)
+        store_u32(mut qt, 12u64, 0x20u32, ord)
+        store_u16(mut qt, 16u64, 3u16, ord)
+        store_u32(mut qt, 32u64, 0xA1u32, ord)
+        store_u32(mut qt, 36u64, 0xA2u32, ord)
+        store_u32(mut qt, 40u64, 0xA3u32, ord)
+        let r_qt: QueryTreeReply = QueryTreeReply.parse(qt, ord)?
+        assert r_qt.root == 0x10u32
+        assert r_qt.parent == 0x20u32
+        assert r_qt.children_len == 3u16
+        let cit: U32Iter = r_qt.children()
+        assert cit.next() == .Some(0xA1u32)
+        assert cit.next() == .Some(0xA2u32)
+        assert cit.next() == .Some(0xA3u32)
+        assert cit.next() is .None
+
+        // 4. GetPropertyReply (format 8, 16, 32, and 0)
+        let gp32: [u8; 40] = [0u8; 40]
+        gp32[0u64] = RESPONSE_REPLY
+        gp32[1u64] = 32u8
+        store_u16(mut gp32, 2u64, 104u16, ord)
+        store_u32(mut gp32, 4u64, 2u32, ord)
+        store_u32(mut gp32, 8u64, 6u32, ord) // ATOM_CARDINAL
+        store_u32(mut gp32, 12u64, 0u32, ord)
+        store_u32(mut gp32, 16u64, 2u32, ord) // value_len = 2 u32s
+        store_u32(mut gp32, 32u64, 0xCAFE_BABEu32, ord)
+        store_u32(mut gp32, 36u64, 0x1234_5678u32, ord)
+        let r_gp: GetPropertyReply = GetPropertyReply.parse(gp32, ord)?
+        assert r_gp.format == 32u8
+        assert r_gp.type_atom == 6u32
+        let .Some(pit) = r_gp.value32() else { assert false; return }
+        assert pit.next() == .Some(0xCAFE_BABEu32)
+        assert pit.next() == .Some(0x1234_5678u32)
+        assert pit.next() is .None
+
+        let gp16: [u8; 36] = [0u8; 36]
+        gp16[0u64] = RESPONSE_REPLY
+        gp16[1u64] = 16u8
+        store_u16(mut gp16, 2u64, 105u16, ord)
+        store_u32(mut gp16, 4u64, 1u32, ord)
+        store_u32(mut gp16, 16u64, 2u32, ord)
+        store_u16(mut gp16, 32u64, 0x1122u16, ord)
+        store_u16(mut gp16, 34u64, 0x3344u16, ord)
+        let r_gp16: GetPropertyReply = GetPropertyReply.parse(gp16, ord)?
+        let .Some(pit16) = r_gp16.value16() else { assert false; return }
+        assert pit16.next() == .Some(0x1122u16)
+        assert pit16.next() == .Some(0x3344u16)
+
+        // 5. InternAtomReply & GetAtomNameReply
+        let ia: [u8; 32] = [0u8; 32]
+        ia[0u64] = RESPONSE_REPLY
+        store_u16(mut ia, 2u64, 106u16, ord)
+        store_u32(mut ia, 8u64, 327u32, ord)
+        let r_ia: InternAtomReply = InternAtomReply.parse(ia, ord)?
+        assert r_ia.atom == 327u32
+
+        let gan: std.bytes.Bytes = std.bytes.Bytes.new()
+        gan.push_byte(RESPONSE_REPLY)
+        gan.push_byte(0u8)
+        push_u16_order(mut gan, 107u16, ord)
+        push_u32_order(mut gan, 3u32, ord) // 12 bytes extra
+        push_u16_order(mut gan, 10u16, ord) // "UTF8_STRING" -> 10 bytes "UTF8_STRIN"
+        let z: u64 = 0u64
+        while z < 22u64 {
+            gan.push_byte(0u8)
+            z += 1u64
+        }
+        gan.push_str("WM_DELETE!")
+        gan.push_bytes([0u8, 0u8])
+        let r_gan: GetAtomNameReply = GetAtomNameReply.parse(gan.view_of(), ord)?
+        assert slice_eq(r_gan.name, "WM_DELETE!")
+
+        // 6. QueryPointerReply
+        let qp: [u8; 32] = [0u8; 32]
+        qp[0u64] = RESPONSE_REPLY
+        qp[1u64] = 1u8
+        store_u16(mut qp, 2u64, 108u16, ord)
+        store_u32(mut qp, 8u64, 1u32, ord)
+        store_u32(mut qp, 12u64, 2u32, ord)
+        store_u16(mut qp, 16u64, 640u16, ord)
+        store_u16(mut qp, 18u64, 480u16, ord)
+        store_u16(mut qp, 20u64, (-10i16).to_u16(), ord)
+        store_u16(mut qp, 22u64, 20u16, ord)
+        store_u16(mut qp, 24u64, 0x0104u16, ord)
+        let r_qp: QueryPointerReply = QueryPointerReply.parse(qp, ord)?
+        assert r_qp.same_screen
+        assert r_qp.win_x == -10i16
+        assert r_qp.mask == 0x0104u16
+
+        // 7. ListExtensionsReply (3 STR8 entries: "RANDR", "RENDER", "XFIXES")
+        let le: std.bytes.Bytes = std.bytes.Bytes.new()
+        le.push_byte(RESPONSE_REPLY)
+        le.push_byte(3u8) // names_len
+        push_u16_order(mut le, 109u16, ord)
+        push_u32_order(mut le, 5u32, ord) // 20 bytes extra (6+7+7=20)
+        let zp: u64 = 0u64
+        while zp < 24u64 {
+            le.push_byte(0u8)
+            zp += 1u64
+        }
+        le.push_byte(5u8)
+        le.push_str("RANDR")
+        le.push_byte(6u8)
+        le.push_str("RENDER")
+        le.push_byte(6u8)
+        le.push_str("XFIXES")
+        let r_le: ListExtensionsReply = ListExtensionsReply.parse(le.view_of(), ord)?
+        let sit: Str8Iter = r_le.names()
+        assert sit.remaining() == 3u64
+        let .Some(s0) = sit.next() else { assert false; return }
+        let .Some(s1) = sit.next() else { assert false; return }
+        let .Some(s2) = sit.next() else { assert false; return }
+        assert slice_eq(s0, "RANDR")
+        assert slice_eq(s1, "RENDER")
+        assert slice_eq(s2, "XFIXES")
+        assert sit.next() is .None
+
+        // 8. QueryExtensionReply
+        let qe: [u8; 32] = [0u8; 32]
+        qe[0u64] = RESPONSE_REPLY
+        store_u16(mut qe, 2u64, 110u16, ord)
+        qe[8u64] = 1u8
+        qe[9u64] = 140u8
+        qe[10u64] = 89u8
+        qe[11u64] = 147u8
+        let r_qe: QueryExtensionReply = QueryExtensionReply.parse(qe, ord)?
+        assert r_qe.present
+        assert r_qe.major_opcode == 140u8
+        assert r_qe.first_event == 89u8
+        assert r_qe.first_error == 147u8
+
+        // 9. GetKeyboardMappingReply (4 keysyms)
+        let km: [u8; 48] = [0u8; 48]
+        km[0u64] = RESPONSE_REPLY
+        km[1u64] = 2u8
+        store_u16(mut km, 2u64, 111u16, ord)
+        store_u32(mut km, 4u64, 4u32, ord)
+        store_u32(mut km, 32u64, 0x0061u32, ord)
+        store_u32(mut km, 36u64, 0x0041u32, ord)
+        store_u32(mut km, 40u64, 0x0062u32, ord)
+        store_u32(mut km, 44u64, 0x0042u32, ord)
+        let r_km: GetKeyboardMappingReply = GetKeyboardMappingReply.parse(km, ord)?
+        assert r_km.keysyms_per_keycode == 2u8
+        let kit: U32Iter = r_km.keysyms()
+        assert kit.remaining() == 4u64
+        assert kit.next() == .Some(0x0061u32)
+        assert kit.next() == .Some(0x0041u32)
+        assert kit.next() == .Some(0x0062u32)
+        assert kit.next() == .Some(0x0042u32)
+        assert kit.next() is .None
+
+        oi += 1u64
+    }
+}
+
+test "writer_and_slice_writer_parity_all_17_requests" {
+    let orders: [ByteOrder; 2] = [.LsbFirst, .MsbFirst]
+    let oi: u64 = 0u64
+    while oi < 2u64 {
+        let ord: ByteOrder = orders[oi]
+        let w: X11Writer = X11Writer.new(ord)
+        let sw: SliceX11Writer = SliceX11Writer.new(ord)
+        let sbuf: [u8; 1024] = [0u8; 1024]
+
+        let ev32: [u8; 32] = [0u8; 32]
+        ev32[0u64] = EVENT_CLIENT_MESSAGE
+        ev32[1u64] = 32u8
+        let rects: [Rectangle; 2] = [
+            Rectangle { x: -4i16, y: 8i16, width: 100u16, height: 50u16 },
+            Rectangle { x: 10i16, y: 20i16, width: 30u16, height: 40u16 },
+        ]
+
+        // 1. CreateWindow
+        let l1: u64 = w.write_create_window(
+            24u8, 0x0400_0001u32, 0x100u32, -10i16, 20i16, 800u16, 600u16, 1u16,
+            WINDOW_CLASS_INPUT_OUTPUT, 0x21u32, CW_BACK_PIXEL | CW_EVENT_MASK,
+            [0x00FF_FFFFu32, EVENT_MASK_EXPOSURE | EVENT_MASK_KEY_PRESS],
+        )?
+        assert sw.write_create_window(
+            mut sbuf, 24u8, 0x0400_0001u32, 0x100u32, -10i16, 20i16, 800u16, 600u16, 1u16,
+            WINDOW_CLASS_INPUT_OUTPUT, 0x21u32, CW_BACK_PIXEL | CW_EVENT_MASK,
+            [0x00FF_FFFFu32, EVENT_MASK_EXPOSURE | EVENT_MASK_KEY_PRESS],
+        )? == l1
+
+        // 2. ChangeWindowAttributes
+        let l2: u64 = w.write_change_window_attributes(
+            0x0400_0001u32, CW_OVERRIDE_REDIRECT | CW_CURSOR, [1u32, 0x55u32],
+        )?
+        assert sw.write_change_window_attributes(
+            mut sbuf, 0x0400_0001u32, CW_OVERRIDE_REDIRECT | CW_CURSOR, [1u32, 0x55u32],
+        )? == l2
+
+        // 3-4. MapWindow & UnmapWindow
+        let l3: u64 = w.write_map_window(0x0400_0001u32)
+        assert sw.write_map_window(mut sbuf, 0x0400_0001u32)? == l3
+        let l4: u64 = w.write_unmap_window(0x0400_0001u32)
+        assert sw.write_unmap_window(mut sbuf, 0x0400_0001u32)? == l4
+
+        // 5. ConfigureWindow (negative x as u32 bits)
+        let l5: u64 = w.write_configure_window(
+            0x0400_0001u32,
+            CONFIG_WINDOW_X | CONFIG_WINDOW_WIDTH | CONFIG_WINDOW_STACK_MODE,
+            [(-15i32).to_u32(), 1024u32, STACK_MODE_ABOVE.to_u32()],
+        )?
+        assert sw.write_configure_window(
+            mut sbuf,
+            0x0400_0001u32,
+            CONFIG_WINDOW_X | CONFIG_WINDOW_WIDTH | CONFIG_WINDOW_STACK_MODE,
+            [(-15i32).to_u32(), 1024u32, STACK_MODE_ABOVE.to_u32()],
+        )? == l5
+
+        // 6. InternAtom (11 bytes -> 1 pad byte)
+        let l6: u64 = w.write_intern_atom(true, "UTF8_STRING")?
+        assert sw.write_intern_atom(mut sbuf, true, "UTF8_STRING")? == l6
+
+        // 7. ChangeProperty (format 8, 5 bytes -> 3 pad bytes)
+        let l7: u64 = w.write_change_property(
+            PROP_MODE_REPLACE, 0x0400_0001u32, 39u32, 31u32, 8u8, "Hello",
+        )?
+        assert sw.write_change_property(
+            mut sbuf, PROP_MODE_REPLACE, 0x0400_0001u32, 39u32, 31u32, 8u8, "Hello",
+        )? == l7
+
+        // 8. GetProperty
+        let l8: u64 = w.write_get_property(false, 0x0400_0001u32, 39u32, 0u32, 0u32, 1024u32)
+        assert sw.write_get_property(mut sbuf, false, 0x0400_0001u32, 39u32, 0u32, 0u32, 1024u32)? == l8
+
+        // 9-10. QueryTree & GetGeometry
+        let l9: u64 = w.write_query_tree(0x100u32)
+        assert sw.write_query_tree(mut sbuf, 0x100u32)? == l9
+        let l10: u64 = w.write_get_geometry(0x0400_0001u32)
+        assert sw.write_get_geometry(mut sbuf, 0x0400_0001u32)? == l10
+
+        // 11. SendEvent
+        let l11: u64 = w.write_send_event(true, 0x100u32, EVENT_MASK_SUBSTRUCTURE_REDIRECT, ev32)?
+        assert sw.write_send_event(mut sbuf, true, 0x100u32, EVENT_MASK_SUBSTRUCTURE_REDIRECT, ev32)? == l11
+
+        // 12. PutImage (7 bytes -> 1 pad byte)
+        let l12: u64 = w.write_put_image(
+            IMAGE_FORMAT_Z_PIXMAP, 0x0400_0001u32, 0x0400_0002u32,
+            2u16, 1u16, -2i16, 3i16, 0u8, 24u8, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8],
+        )?
+        assert sw.write_put_image(
+            mut sbuf, IMAGE_FORMAT_Z_PIXMAP, 0x0400_0001u32, 0x0400_0002u32,
+            2u16, 1u16, -2i16, 3i16, 0u8, 24u8, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8],
+        )? == l12
+
+        // 13. PolyFillRectangle
+        let l13: u64 = w.write_poly_fill_rectangle(0x0400_0001u32, 0x0400_0002u32, rects)?
+        assert sw.write_poly_fill_rectangle(mut sbuf, 0x0400_0001u32, 0x0400_0002u32, rects)? == l13
+
+        // 14-15. CreateGC & FreeGC
+        let l14: u64 = w.write_create_gc(
+            0x0400_0002u32, 0x0400_0001u32, GC_FOREGROUND | GC_LINE_WIDTH, [0x00FF_0000u32, 2u32],
+        )?
+        assert sw.write_create_gc(
+            mut sbuf, 0x0400_0002u32, 0x0400_0001u32, GC_FOREGROUND | GC_LINE_WIDTH, [0x00FF_0000u32, 2u32],
+        )? == l14
+        let l15: u64 = w.write_free_gc(0x0400_0002u32)
+        assert sw.write_free_gc(mut sbuf, 0x0400_0002u32)? == l15
+
+        // 16. QueryExtension
+        let l16: u64 = w.write_query_extension("RANDR")?
+        assert sw.write_query_extension(mut sbuf, "RANDR")? == l16
+
+        // 17. GenericRequest (NoOperation opcode 127, 3-byte payload -> 1 pad byte)
+        let l17: u64 = w.write_generic_request(REQ_NO_OPERATION, 0u8, [9u8, 8u8, 7u8])?
+        assert sw.write_generic_request(mut sbuf, REQ_NO_OPERATION, 0u8, [9u8, 8u8, 7u8])? == l17
+
+        // Byte-for-byte parity between X11Writer and SliceX11Writer
+        assert w.len() == sw.len()
+        assert slice_eq(w.as_bytes(), sbuf[0u64..sw.len()])
+
+        // Parse every single request back in stream order and verify exact count = 17
+        let stream: [u8] = w.as_bytes()
+        let pos: u64 = 0u64
+        let count: u64 = 0u64
+        while pos < stream.len() {
+            let rv: RequestView = RequestView.parse(stream[pos..stream.len()], ord, false)?
+            match rv {
+                .CreateWindow(r) => {
+                    assert r.depth == 24u8 && r.x == -10i16 && r.width == 800u16
+                    let vit: U32Iter = r.values()
+                    assert vit.next() == .Some(0x00FF_FFFFu32)
+                    assert vit.next() == .Some(EVENT_MASK_EXPOSURE | EVENT_MASK_KEY_PRESS)
+                },
+                .InternAtom(r) => {
+                    assert r.only_if_exists && slice_eq(r.name, "UTF8_STRING")
+                },
+                .ChangeProperty(r) => {
+                    assert r.format == 8u8 && r.data_len == 5u32 && slice_eq(r.data, "Hello")
+                },
+                .PolyFillRectangle(r) => {
+                    let rit: RectangleIter = r.rectangles()
+                    assert rit.next() == .Some(rects[0u64])
+                    assert rit.next() == .Some(rects[1u64])
+                    assert rit.next() is .None
+                },
+                .QueryExtension(r) => assert slice_eq(r.name, "RANDR"),
+                .Generic(r) => assert r.header.major_opcode == REQ_NO_OPERATION && r.payload.len() == 4u64,
+                _ => (),
+            }
+            pos += rv.wire_len()
+            count += 1u64
+        }
+        assert count == 17u64
+        oi += 1u64
+    }
+}
+
+test "big_requests_header_and_writer_validation_errors" {
+    // BigRequests header: major=127, minor=0, len16=0, big_len=3 (12 bytes total)
+    let br: [u8; 12] = [0u8; 12]
+    br[0u64] = REQ_NO_OPERATION
+    store_u32(mut br, 4u64, 3u32, .LsbFirst)
+    let h: RequestHeaderView = RequestHeaderView.parse(br, .LsbFirst, true)?
+    assert h.is_big_request
+    assert h.header_len == 8u64
+    assert h.remaining_length_words == 1u32
+    assert h.total_wire_len == 12u64
+
+    // Same header rejected when big_requests=false
+    let rej_br: bool = try {
+        let _ = RequestHeaderView.parse(br, .LsbFirst, false)?
+        false
+    } catch {
+        WireError.InvalidRequestHeader { length, .. } => length == 0u16,
+        _ => ?,
+    }
+    assert rej_br
+
+    // Mismatched value_mask count rejected
+    let w: X11Writer = X11Writer.new(.LsbFirst)
+    let rej_mask: bool = try {
+        let _ = w.write_change_window_attributes(1u32, CW_BACK_PIXEL | CW_CURSOR, [42u32])?
+        false
+    } catch {
+        WireError.InvalidValueMask { expected_values, actual_values, .. } => {
+            expected_values == 2u64 && actual_values == 1u64
+        },
+        _ => ?,
+    }
+    assert rej_mask
+
+    // SliceX11Writer BufferTooSmall
+    let sw: SliceX11Writer = SliceX11Writer.new(.LsbFirst)
+    let tiny: [u8; 4] = [0u8; 4]
+    let rej_buf: bool = try {
+        let _ = sw.write_map_window(mut tiny, 1u32)?
+        false
+    } catch {
+        WireError.BufferTooSmall { needed, available } => needed == 8u64 && available == 4u64,
+        _ => ?,
+    }
+    assert rej_buf
+}
+
+test "xauth_upstream_vectors_and_wildcard_matching" {
+    // Exact byte vector from upstream x11rb-protocol src/xauth.rs::test_read_iterate
+    let raw: [u8; 47] = [
+        0x01u8, 0x00u8, 0x00u8, 0x07u8, 0x5Au8, 0x77u8, 0x65u8, 0x69u8, 0x4Cu8, 0x45u8, 0x44u8,
+        0x00u8, 0x01u8, 0x31u8, 0x00u8, 0x03u8, 0x62u8, 0x61u8, 0x72u8, 0x00u8, 0x04u8, 0xDEu8,
+        0xADu8, 0xBEu8, 0xEFu8,
+        0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x00u8, 0x01u8, 0x32u8,
+        0x00u8, 0x03u8, 0x62u8, 0x61u8, 0x7Au8, 0x00u8, 0x04u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8,
+    ]
+    let it: AuthEntryIter = AuthEntryIter.new(raw)
+    let .Some(e1) = it.next()? else { assert false; return }
+    assert e1.family == AUTH_FAMILY_LOCAL
+    assert slice_eq(e1.address, "ZweiLED")
+    assert slice_eq(e1.number, "1")
+    assert slice_eq(e1.name, "bar")
+    assert slice_eq(e1.data, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+
+    let .Some(e2) = it.next()? else { assert false; return }
+    assert e2.family == AUTH_FAMILY_INTERNET
+    assert slice_eq(e2.address, [1u8, 2u8, 3u8, 4u8])
+    assert slice_eq(e2.number, "2")
+    assert slice_eq(e2.name, "baz")
+    assert slice_eq(e2.data, [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8])
+    assert it.next()? is .None
+
+    // Build wildcard + MIT-MAGIC-COOKIE-1 stream and verify matching rules
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = write_auth_entry(
+        mut b, AUTH_FAMILY_LOCAL, "workstation", "", "MIT-MAGIC-COOKIE-1",
+        [0x10u8, 0x20u8, 0x30u8, 0x40u8],
+    )?
+    let _ = write_auth_entry(
+        mut b, AUTH_FAMILY_WILD, [], "9", "MIT-MAGIC-COOKIE-1",
+        [0x99u8, 0x88u8],
+    )?
+    let found1: Option<AuthEntryView> = find_auth_entry(
+        b.view_of(), AUTH_FAMILY_LOCAL, "workstation", "42", "MIT-MAGIC-COOKIE-1",
+    )?
+    let .Some(m1) = found1 else { assert false; return }
+    assert slice_eq(m1.data, [0x10u8, 0x20u8, 0x30u8, 0x40u8])
+
+    let found2: Option<AuthEntryView> = find_auth_entry(
+        b.view_of(), AUTH_FAMILY_INTERNET, [127u8, 0u8, 0u8, 1u8], "9", "MIT-MAGIC-COOKIE-1",
+    )?
+    let .Some(m2) = found2 else { assert false; return }
+    assert slice_eq(m2.data, [0x99u8, 0x88u8])
+
+    // Mismatch returns None
+    let miss: Option<AuthEntryView> = find_auth_entry(
+        b.view_of(), AUTH_FAMILY_INTERNET, [127u8, 0u8, 0u8, 1u8], "1", "MIT-MAGIC-COOKIE-1",
+    )?
+    assert miss is .None
+}
+
+test "replies_error_cases_format_zero_truncation_and_bad_rt" {
+    // GetPropertyReply with format=0 (property does not exist)
+    let gp0: [u8; 32] = [0u8; 32]
+    gp0[0u64] = RESPONSE_REPLY
+    gp0[1u64] = 0u8
+    store_u16(mut gp0, 2u64, 55u16, .LsbFirst)
+    let r0: GetPropertyReply = GetPropertyReply.parse(gp0, .LsbFirst)?
+    assert r0.format == 0u8
+    assert r0.value.len() == 0u64
+    assert r0.value8() is .None
+    assert r0.value16() is .None
+    assert r0.value32() is .None
+
+    // GetPropertyReply invalid format=24 rejected
+    gp0[1u64] = 24u8
+    let bad_fmt: bool = try {
+        let _ = GetPropertyReply.parse(gp0, .LsbFirst)?
+        false
+    } catch {
+        WireError.InvalidPropertyFormat { format } => format == 24u8,
+        _ => ?,
+    }
+    assert bad_fmt
+
+    // GetWindowAttributesReply with length=0 (only 32B instead of >= 44B) rejected
+    let gwa_short: [u8; 32] = [0u8; 32]
+    gwa_short[0u64] = RESPONSE_REPLY
+    let bad_gwa: bool = try {
+        let _ = GetWindowAttributesReply.parse(gwa_short, .LsbFirst)?
+        false
+    } catch {
+        WireError.InvalidReplyLength { declared_bytes, .. } => declared_bytes == 32u64,
+        _ => ?,
+    }
+    assert bad_gwa
+
+    // ReplyHeaderView with response_type=2 rejected
+    gwa_short[0u64] = 2u8
+    let bad_rt: bool = try {
+        let _ = ReplyHeaderView.parse(gwa_short, .LsbFirst)?
+        false
+    } catch {
+        WireError.InvalidResponseType { expected, found } => expected == 1u8 && found == 2u8,
+        _ => ?,
+    }
+    assert bad_rt
+
+    // ListExtensionsReply truncated STR8 entry rejected
+    let bad_le: [u8; 36] = [0u8; 36]
+    bad_le[0u64] = RESPONSE_REPLY
+    bad_le[1u64] = 1u8 // 1 name
+    store_u32(mut bad_le, 4u64, 1u32, .LsbFirst) // 4 bytes extra
+    bad_le[32u64] = 10u8 // claims 10 bytes, only 3 remain
+    let bad_str8: bool = try {
+        let _ = ListExtensionsReply.parse(bad_le, .LsbFirst)?
+        false
+    } catch {
+        WireError.Truncated { .. } => true,
+        _ => ?,
+    }
+    assert bad_str8
+}
+
+test "writer_property_alignment_send_event_and_high_mask_errors" {
+    let w: X11Writer = X11Writer.new(.LsbFirst)
+
+    // ChangeProperty with format=16 and odd byte count rejected
+    let bad_align: bool = try {
+        let _ = w.write_change_property(PROP_MODE_REPLACE, 1u32, 2u32, 3u32, 16u8, [1u8, 2u8, 3u8])?
+        false
+    } catch {
+        WireError.InvalidAlignment { expected, actual } => expected == 2u64 && actual == 3u64,
+        _ => ?,
+    }
+    assert bad_align
+
+    // SendEvent with non-32-byte event rejected
+    let bad_se: bool = try {
+        let _ = w.write_send_event(false, 1u32, 0u32, [0u8; 16])?
+        false
+    } catch {
+        WireError.InvalidAlignment { expected, actual } => expected == 32u64 && actual == 16u64,
+        _ => ?,
+    }
+    assert bad_se
+
+    // ConfigureWindow with invalid high bit (1 << 10) rejected
+    let bad_cw: bool = try {
+        let _ = w.write_configure_window(1u32, 1u16 << 10u16, [0u32])?
+        false
+    } catch {
+        WireError.InvalidValueMask { .. } => true,
+        _ => ?,
+    }
+    assert bad_cw
+
+    // CreateGC with invalid high bit (1 << 25) rejected
+    let bad_gc: bool = try {
+        let _ = w.write_create_gc(1u32, 2u32, 1u32 << 25u32, [0u32])?
+        false
+    } catch {
+        WireError.InvalidValueMask { .. } => true,
+        _ => ?,
+    }
+    assert bad_gc
+}
+
+test "xauth_all_upstream_match_and_mismatch_cases_and_truncation" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = write_auth_entry(mut b, AUTH_FAMILY_LOCAL, "hostA", "42", "MIT-MAGIC-COOKIE-1", "1234")?
+    let entry: AuthEntryView = AuthEntryView.parse(b.view_of())?
+
+    // Direct match
+    assert entry.matches(AUTH_FAMILY_LOCAL, "hostA", "42", "MIT-MAGIC-COOKIE-1")
+    // Wildcard query family matches
+    assert entry.matches(AUTH_FAMILY_WILD, [], "42", "MIT-MAGIC-COOKIE-1")
+    // Family mismatch
+    assert !entry.matches(AUTH_FAMILY_KRB5_PRINCIPAL, "hostA", "42", "MIT-MAGIC-COOKIE-1")
+    // Address mismatch
+    assert !entry.matches(AUTH_FAMILY_LOCAL, "hostB", "42", "MIT-MAGIC-COOKIE-1")
+    // Display number mismatch
+    assert !entry.matches(AUTH_FAMILY_LOCAL, "hostA", "1337", "MIT-MAGIC-COOKIE-1")
+    // Protocol mismatch
+    assert !entry.matches(AUTH_FAMILY_LOCAL, "hostA", "42", "XDM-AUTHORIZATION-1")
+
+    // Truncated .Xauthority record rejected
+    let trunc: [u8; 5] = [0x01u8, 0x00u8, 0x00u8, 0x07u8, 0x41u8]
+    let rej: bool = try {
+        let _ = AuthEntryView.parse(trunc)?
+        false
+    } catch {
+        WireError.InvalidAuthEntry { .. } => true,
+        _ => ?,
+    }
+    assert rej
+}

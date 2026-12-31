@@ -1,0 +1,7 @@
+_upstream/
+fixture.bin
+.blood/
+.blood-db/
+.pkg-cache/
+target/
+*.tmp

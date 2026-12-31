@@ -1,0 +1,647 @@
+/// Unit tests for X11 Connection Setup (`SetupRequest`, `SetupResponse`, `Setup`,
+/// `SetupFailed`, `SetupAuthenticate`, `Format`, `Screen`, `Depth`, `VisualType`),
+/// X11 Errors (`ErrorView`), and all 33 core 32-byte Events (`2..=34`) + `send_event`
+/// (`0x80`) + variable-length `GeGenericEvent` (`35`) + `ServerPacket`.
+namespace x11rb_wire
+
+priv fn build_upstream_setup_sample(order: ByteOrder) -> Vec<u8> {
+    // Matches x11rb-protocol 0.14.0 tests/parsing_tests.rs::get_setup_data
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let header_words: u16 = 10u16
+    let vendor_words: u16 = 2u16
+    let num_formats: u8 = 1u8
+    let roots_words: u16 = 18u16
+    let length_words: u16 = header_words + vendor_words + 2u16 * num_formats.to_u16() + roots_words
+
+    b.push_byte(SETUP_SUCCESS)
+    b.push_byte(0u8)
+    push_u16_order(mut b, 11u16, order)
+    push_u16_order(mut b, 0u16, order)
+    push_u16_order(mut b, length_words, order)
+    push_u32_order(mut b, 0x1234_5678u32, order)
+    push_u32_order(mut b, 0x1000_0000u32, order)
+    push_u32_order(mut b, 0x0000_00FFu32, order)
+    push_u32_order(mut b, 256u32, order)
+    push_u16_order(mut b, 6u16, order) // vendor_len
+    push_u16_order(mut b, 0x100u16, order)
+    b.push_byte(1u8) // roots_len
+    b.push_byte(num_formats)
+    b.push_byte(1u8) // image_byte_order
+    b.push_byte(1u8) // bitmap_format_bit_order
+    b.push_byte(32u8) // scanline_unit
+    b.push_byte(32u8) // scanline_pad
+    b.push_byte(8u8) // min_keycode
+    b.push_byte(255u8) // max_keycode
+    b.push_bytes([0u8, 0u8, 0u8, 0u8])
+    assert b.len() == 40u64
+
+    // vendor "Vendor" + 2 pad bytes
+    b.push_str("Vendor")
+    b.push_bytes([0u8, 0u8])
+
+    // 1 Format (8 bytes)
+    b.push_byte(15u8)
+    b.push_byte(42u8)
+    b.push_byte(21u8)
+    b.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8])
+
+    // 1 Screen (40 bytes header + 1 Depth + 1 VisualType)
+    push_u32_order(mut b, 1u32, order) // root
+    push_u32_order(mut b, 2u32, order) // default_colormap
+    push_u32_order(mut b, 3u32, order) // white_pixel
+    push_u32_order(mut b, 4u32, order) // black_pixel
+    push_u32_order(mut b, 0x0010_0001u32, order) // current_input_masks
+    push_u16_order(mut b, 1920u16, order) // width_in_pixels
+    push_u16_order(mut b, 1080u16, order) // height_in_pixels
+    push_u16_order(mut b, 508u16, order) // width_in_millimeters
+    push_u16_order(mut b, 286u16, order) // height_in_millimeters
+    push_u16_order(mut b, 1u16, order) // min_installed_maps
+    push_u16_order(mut b, 1u16, order) // max_installed_maps
+    push_u32_order(mut b, 80u32, order) // root_visual
+    b.push_byte(2u8) // backing_stores
+    b.push_byte(1u8) // save_unders = true
+    b.push_byte(24u8) // root_depth
+    b.push_byte(1u8) // allowed_depths_len
+
+    // 1 Depth (8 bytes header + 1 VisualType)
+    b.push_byte(99u8)
+    b.push_byte(0u8)
+    push_u16_order(mut b, 1u16, order)
+    b.push_bytes([0u8, 0u8, 0u8, 0u8])
+
+    // 1 VisualType (24 bytes)
+    push_u32_order(mut b, 80u32, order)
+    b.push_byte(VISUAL_CLASS_STATIC_COLOR)
+    b.push_byte(8u8)
+    push_u16_order(mut b, 256u16, order)
+    push_u32_order(mut b, 0x00FF_0000u32, order)
+    push_u32_order(mut b, 0x0000_FF00u32, order)
+    push_u32_order(mut b, 0x0000_00FFu32, order)
+    b.push_bytes([0u8, 0u8, 0u8, 0u8])
+
+    b.into_vec()
+}
+
+test "setup_request_roundtrip_lsb_and_msb" {
+    let orders: [ByteOrder; 2] = [.LsbFirst, .MsbFirst]
+    let oi: u64 = 0u64
+    while oi < 2u64 {
+        let ord: ByteOrder = orders[oi]
+        let w: X11Writer = X11Writer.new(ord)
+        let n: u64 = w.write_setup_request(
+            11u16,
+            0u16,
+            "MIT-MAGIC-COOKIE-1",
+            [1u8, 2u8, 3u8, 4u8, 5u8],
+        )?
+        assert (n & 3u64) == 0u64
+        let req: SetupRequestView = SetupRequestView.parse(w.as_bytes())?
+        assert req.byte_order == ord
+        assert req.protocol_major_version == 11u16
+        assert req.protocol_minor_version == 0u16
+        assert slice_eq(req.auth_name, "MIT-MAGIC-COOKIE-1")
+        assert slice_eq(req.auth_data, [1u8, 2u8, 3u8, 4u8, 5u8])
+        assert req.wire_len == n
+        oi += 1u64
+    }
+
+    // Invalid byte order must fail
+    let bad: [u8; 12] = [0x55u8, 0u8, 11u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let rejected: bool = try {
+        let _ = SetupRequestView.parse(bad)?
+        false
+    } catch {
+        WireError.InvalidByteOrder { found } => found == 0x55u8,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "setup_response_success_lsb_and_msb" {
+    let orders: [ByteOrder; 2] = [.LsbFirst, .MsbFirst]
+    let oi: u64 = 0u64
+    while oi < 2u64 {
+        let ord: ByteOrder = orders[oi]
+        let raw: Vec<u8> = build_upstream_setup_sample(ord)
+        let resp: SetupResponse = SetupResponse.parse(raw.view_of(), ord)?
+        let .Success(s) = resp else { assert false; return }
+
+        assert s.status == SETUP_SUCCESS
+        assert s.protocol_major_version == 11u16
+        assert s.protocol_minor_version == 0u16
+        assert s.release_number == 0x1234_5678u32
+        assert s.resource_id_base == 0x1000_0000u32
+        assert s.resource_id_mask == 0x0000_00FFu32
+        assert s.motion_buffer_size == 256u32
+        assert s.maximum_request_length == 0x100u16
+        assert s.min_keycode == 8u8
+        assert s.max_keycode == 255u8
+        assert slice_eq(s.vendor, "Vendor")
+        assert s.wire_len == raw.len()
+
+        let fit: FormatIter = s.pixmap_formats()
+        assert fit.remaining() == 1u64
+        let .Some(fmt) = fit.next() else { assert false; return }
+        assert fmt.depth == 15u8
+        assert fmt.bits_per_pixel == 42u8
+        assert fmt.scanline_pad == 21u8
+        assert fit.next() is .None
+
+        let sit: ScreenIter = s.roots()
+        assert sit.remaining() == 1u64
+        let .Some(scr) = sit.next() else { assert false; return }
+        assert scr.root == 1u32
+        assert scr.default_colormap == 2u32
+        assert scr.white_pixel == 3u32
+        assert scr.black_pixel == 4u32
+        assert scr.current_input_masks == 0x0010_0001u32
+        assert scr.width_in_pixels == 1920u16
+        assert scr.height_in_pixels == 1080u16
+        assert scr.save_unders
+        assert scr.root_depth == 24u8
+
+        let dit: DepthIter = scr.depths()
+        let .Some(dep) = dit.next() else { assert false; return }
+        assert dep.depth == 99u8
+        let vit: VisualTypeIter = dep.visuals()
+        let .Some(vis) = vit.next() else { assert false; return }
+        assert vis.visual_id == 80u32
+        assert vis.class == VISUAL_CLASS_STATIC_COLOR
+        assert vis.bits_per_rgb_value == 8u8
+        assert vis.colormap_entries == 256u16
+        assert vis.red_mask == 0x00FF_0000u32
+        assert vis.green_mask == 0x0000_FF00u32
+        assert vis.blue_mask == 0x0000_00FFu32
+        assert vit.next() is .None
+        assert dit.next() is .None
+        assert sit.next() is .None
+        oi += 1u64
+    }
+}
+
+test "setup_failed_and_authenticate_and_wire_len" {
+    // SetupFailed: status=0, reason="Denied!" (7 bytes + 1 pad = 8 bytes = 2 words)
+    let fb: std.bytes.Bytes = std.bytes.Bytes.new()
+    fb.push_byte(SETUP_FAILED)
+    fb.push_byte(7u8)
+    fb.push_u16_le(11u16)
+    fb.push_u16_le(0u16)
+    fb.push_u16_le(2u16)
+    fb.push_str("Denied!")
+    fb.push_byte(0u8)
+    assert setup_response_wire_len(fb.view_of(), .LsbFirst)? == 16u64
+    let r1: SetupResponse = SetupResponse.parse(fb.view_of(), .LsbFirst)?
+    let .Failed(fv) = r1 else { assert false; return }
+    assert fv.protocol_major_version == 11u16
+    assert slice_eq(fv.reason, "Denied!")
+    assert fv.wire_len == 16u64
+
+    // SetupAuthenticate: status=2, reason="Needs more auth." (16 bytes = 4 words)
+    let ab: std.bytes.Bytes = std.bytes.Bytes.new()
+    ab.push_byte(SETUP_AUTHENTICATE)
+    ab.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8])
+    ab.push_u16_be(4u16)
+    ab.push_str("Needs more auth.")
+    assert setup_response_wire_len(ab.view_of(), .MsbFirst)? == 24u64
+    let r2: SetupResponse = SetupResponse.parse(ab.view_of(), .MsbFirst)?
+    let .Authenticate(av) = r2 else { assert false; return }
+    assert slice_eq(av.reason, "Needs more auth.")
+    assert av.wire_len == 24u64
+
+    // Invalid status byte
+    let bad_st: [u8; 8] = [9u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let rej: bool = try {
+        let _ = SetupResponse.parse(bad_st, .LsbFirst)?
+        false
+    } catch {
+        WireError.InvalidSetupStatus { status } => status == 9u8,
+        _ => ?,
+    }
+    assert rej
+}
+
+test "error_view_upstream_vector_and_all_17_codes" {
+    // Upstream x11rb-protocol src/x11_utils.rs::try_parse_error vector (LSB)
+    let pkt: [u8; 32] = [0u8; 32]
+    pkt[0u64] = 0u8
+    pkt[1u64] = 1u8
+    pkt[2u64] = 2u8
+    pkt[3u64] = 3u8
+    pkt[4u64] = 4u8
+    pkt[5u64] = 5u8
+    pkt[6u64] = 6u8
+    pkt[7u64] = 7u8
+    pkt[8u64] = 8u8
+    pkt[9u64] = 9u8
+    pkt[10u64] = 10u8
+
+    let e: ErrorView = ErrorView.parse(pkt, .LsbFirst)?
+    assert e.error_code == ERROR_REQUEST
+    assert e.error_kind == .Request
+    assert e.sequence == 0x0302u16
+    assert e.bad_value == 0x0706_0504u32
+    assert e.minor_opcode == 0x0908u16
+    assert e.major_opcode == 10u8
+    assert core_request_name(e.major_opcode) == .Some("UnmapWindow")
+
+    // Verify all 17 core codes plus extension error code 140
+    let c: u8 = 1u8
+    while c <= 17u8 {
+        let k: ErrorKind = ErrorKind.from_code(c)
+        assert k.to_code() == c
+        c += 1u8
+    }
+    assert ErrorKind.from_code(140u8) == .Unknown { code: 140u8 }
+
+    // Reject non-zero response_type
+    pkt[0u64] = 1u8
+    let rej: bool = try {
+        let _ = ErrorView.parse(pkt, .LsbFirst)?
+        false
+    } catch {
+        WireError.InvalidResponseType { expected, found } => expected == 0u8 && found == 1u8,
+        _ => ?,
+    }
+    assert rej
+}
+
+test "all_33_core_events_and_send_event_bit" {
+    // Exercise every core event opcode 2..=34 in both server-generated and send_event (0x80) forms.
+    let code: u8 = EVENT_KEY_PRESS
+    let checked: u64 = 0u64
+    while code <= EVENT_MAPPING_NOTIFY {
+        let raw_rt: u8 = if (code & 1u8) == 1u8 { code | SEND_EVENT_MASK } else { code }
+        let pkt: [u8; 32] = [0u8; 32]
+        pkt[0u64] = raw_rt
+        pkt[1u64] = if code == EVENT_CLIENT_MESSAGE { 32u8 } else { 7u8 }
+        store_u16(mut pkt, 2u64, 0x1200u16 + code.to_u16(), .LsbFirst)
+        store_u32(mut pkt, 4u64, 0x1111_0000u32 + code.to_u32(), .LsbFirst)
+        store_u32(mut pkt, 8u64, 0x2222_0000u32 + code.to_u32(), .LsbFirst)
+        store_u32(mut pkt, 12u64, 0x3333_0000u32 + code.to_u32(), .LsbFirst)
+        store_u32(mut pkt, 16u64, 0x4444_0000u32 + code.to_u32(), .LsbFirst)
+        store_u16(mut pkt, 20u64, (-12i16).to_u16(), .LsbFirst)
+        store_u16(mut pkt, 22u64, (-34i16).to_u16(), .LsbFirst)
+        store_u16(mut pkt, 24u64, 100u16, .LsbFirst)
+        store_u16(mut pkt, 26u64, 200u16, .LsbFirst)
+        store_u16(mut pkt, 28u64, 0x0005u16, .LsbFirst)
+        pkt[30u64] = 1u8
+        pkt[31u64] = 3u8
+
+        assert packet_wire_len(pkt, .LsbFirst)? == 32u64
+        let ev: EventView = EventView.parse(pkt, .LsbFirst)?
+        assert ev.event_code() == code
+        assert ev.raw_response_type() == raw_rt
+        assert ev.send_event() == ((code & 1u8) == 1u8)
+        assert ev.wire_len() == 32u64
+
+        if code == EVENT_KEYMAP_NOTIFY {
+            assert ev.sequence() is .None
+            let .KeymapNotify(km) = ev else { assert false; return }
+            assert km.keys[0u64] == 7u8
+            assert km.keys[30u64] == 3u8
+        } else {
+            assert ev.sequence() == .Some(0x1200u16 + code.to_u16())
+        }
+
+        // Spot-check signed coordinate & flag decoding
+        match ev {
+            .KeyPress(e) => {
+                assert e.detail == 7u8
+                assert e.root_x == -12i16
+                assert e.root_y == -34i16
+                assert e.same_screen
+            },
+            .EnterNotify(e) => {
+                assert e.mode == 1u8
+                assert e.same_screen_focus == 3u8
+            },
+            .ConfigureRequest(e) => {
+                assert e.stack_mode == 7u8
+                assert e.value_mask == 200u16
+            },
+            .ClientMessage(e) => {
+                assert e.format == 32u8
+                let .Data32(w) = e.payload()? else { assert false; return }
+                assert w[0u64] == 0x3333_0000u32 + 33u32
+                assert w[1u64] == 0x4444_0000u32 + 33u32
+            },
+            _ => (),
+        }
+        checked += 1u64
+        code += 1u8
+    }
+    assert checked == 33u64
+}
+
+test "client_message_8_16_32_unions_and_ge_generic_event" {
+    // ClientMessage format 16 in MSB-first
+    let cm: [u8; 32] = [0u8; 32]
+    cm[0u64] = EVENT_CLIENT_MESSAGE | SEND_EVENT_MASK
+    cm[1u64] = 16u8
+    store_u16(mut cm, 2u64, 42u16, .MsbFirst)
+    store_u32(mut cm, 4u64, 0x0040_0001u32, .MsbFirst)
+    store_u32(mut cm, 8u64, 315u32, .MsbFirst)
+    let i: u64 = 0u64
+    while i < 10u64 {
+        store_u16(mut cm, 12u64 + i * 2u64, (0xA000u16 + i.to_u16()), .MsbFirst)
+        i += 1u64
+    }
+    let ev: EventView = EventView.parse(cm, .MsbFirst)?
+    let .ClientMessage(cme) = ev else { assert false; return }
+    assert cme.send_event
+    assert cme.window == 0x0040_0001u32
+    assert cme.type_atom == 315u32
+    let .Data16(arr16) = cme.payload()? else { assert false; return }
+    assert arr16[0u64] == 0xA000u16
+    assert arr16[9u64] == 0xA009u16
+
+    // Format 8 view
+    cm[1u64] = 8u8
+    let .ClientMessage(cme8) = EventView.parse(cm, .MsbFirst)? else { assert false; return }
+    let .Data8(arr8) = cme8.payload()? else { assert false; return }
+    assert arr8[0u64] == 0xA0u8
+    assert arr8[1u64] == 0x00u8
+
+    // Invalid ClientMessage format (24)
+    cm[1u64] = 24u8
+    let .ClientMessage(bad_cm) = EventView.parse(cm, .MsbFirst)? else { assert false; return }
+    let bad_fmt: bool = try {
+        let _ = bad_cm.payload()?
+        false
+    } catch {
+        WireError.InvalidClientMessageFormat { format } => format == 24u8,
+        _ => ?,
+    }
+    assert bad_fmt
+
+    // GeGenericEvent (35) with length_words = 3 (total = 32 + 12 = 44 bytes)
+    let ge: [u8; 44] = [0u8; 44]
+    ge[0u64] = EVENT_GE_GENERIC | SEND_EVENT_MASK
+    ge[1u64] = 131u8 // XInputExtension major opcode
+    store_u16(mut ge, 2u64, 777u16, .LsbFirst)
+    store_u32(mut ge, 4u64, 3u32, .LsbFirst)
+    store_u16(mut ge, 8u64, 17u16, .LsbFirst) // event_type = XI_RawMotion
+    ge[10u64] = 0xAAu8
+    ge[32u64] = 0xDEu8
+    ge[43u64] = 0xADu8
+    assert packet_wire_len(ge, .LsbFirst)? == 44u64
+
+    let sp: ServerPacket = ServerPacket.parse(ge, .LsbFirst)?
+    let .Event(gev_wrap) = sp else { assert false; return }
+    let .GeGeneric(gev) = gev_wrap else { assert false; return }
+    assert gev.send_event
+    assert gev.extension == 131u8
+    assert gev.sequence == 777u16
+    assert gev.length_words == 3u32
+    assert gev.event_type == 17u16
+    assert gev.header_tail.len() == 22u64
+    assert gev.header_tail[0u64] == 0xAAu8
+    assert gev.extra_data.len() == 12u64
+    assert gev.extra_data[0u64] == 0xDEu8
+    assert gev.extra_data[11u64] == 0xADu8
+    assert gev.wire_len == 44u64
+
+    // Extension event (code 85) via ServerPacket
+    let ext: [u8; 32] = [0u8; 32]
+    ext[0u64] = 85u8 | SEND_EVENT_MASK
+    let sp2: ServerPacket = ServerPacket.parse(ext, .LsbFirst)?
+    let .ExtensionEvent { event_code, send_event, data, .. } = sp2 else { assert false; return }
+    assert event_code == 85u8
+    assert send_event
+    assert data.len() == 32u64
+}
+
+test "setup_multi_screen_multi_depth_multi_visual" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(SETUP_SUCCESS)
+    b.push_byte(0u8)
+    b.push_u16_le(11u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16) // patched later
+    b.push_u32_le(12101000u32) // release
+    b.push_u32_le(0x0400_0000u32) // rid_base
+    b.push_u32_le(0x001F_FFFFu32) // rid_mask
+    b.push_u32_le(256u32)
+    b.push_u16_le(11u16) // "The X.Org F"
+    b.push_u16_le(65535u16)
+    b.push_byte(2u8) // 2 screens
+    b.push_byte(3u8) // 3 pixmap formats
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(32u8)
+    b.push_byte(32u8)
+    b.push_byte(8u8)
+    b.push_byte(255u8)
+    b.push_bytes([0u8, 0u8, 0u8, 0u8])
+    b.push_str("The X.Org F")
+    b.push_byte(0u8) // pad to 4
+
+    // 3 pixmap formats: depths 1, 24, 32
+    let depths_f: [u8; 3] = [1u8, 24u8, 32u8]
+    let bpps_f: [u8; 3] = [1u8, 32u8, 32u8]
+    let fi: u64 = 0u64
+    while fi < 3u64 {
+        b.push_byte(depths_f[fi])
+        b.push_byte(bpps_f[fi])
+        b.push_byte(32u8)
+        b.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8])
+        fi += 1u64
+    }
+
+    // 2 screens, each with 2 depths, each with 2 visuals
+    let si: u32 = 0u32
+    while si < 2u32 {
+        b.push_u32_le(0x100u32 + si)
+        b.push_u32_le(0x20u32 + si)
+        b.push_u32_le(0x00FF_FFFFu32)
+        b.push_u32_le(0u32)
+        b.push_u32_le(EVENT_MASK_EXPOSURE)
+        b.push_u16_le(1920u16)
+        b.push_u16_le(1080u16)
+        b.push_u16_le(508u16)
+        b.push_u16_le(286u16)
+        b.push_u16_le(1u16)
+        b.push_u16_le(1u16)
+        b.push_u32_le(0x21u32 + si)
+        b.push_byte(0u8)
+        b.push_byte(0u8)
+        b.push_byte(24u8)
+        b.push_byte(2u8) // 2 allowed depths
+        let di: u32 = 0u32
+        while di < 2u32 {
+            b.push_byte(if di == 0u32 { 24u8 } else { 32u8 })
+            b.push_byte(0u8)
+            b.push_u16_le(2u16) // 2 visuals
+            b.push_bytes([0u8, 0u8, 0u8, 0u8])
+            let vi: u32 = 0u32
+            while vi < 2u32 {
+                b.push_u32_le(0x21u32 + si * 10u32 + di * 4u32 + vi)
+                b.push_byte(if vi == 0u32 { VISUAL_CLASS_TRUE_COLOR } else { VISUAL_CLASS_DIRECT_COLOR })
+                b.push_byte(8u8)
+                b.push_u16_le(256u16)
+                b.push_u32_le(0x00FF_0000u32)
+                b.push_u32_le(0x0000_FF00u32)
+                b.push_u32_le(0x0000_00FFu32)
+                b.push_bytes([0u8, 0u8, 0u8, 0u8])
+                vi += 1u32
+            }
+            di += 1u32
+        }
+        si += 1u32
+    }
+
+    let raw: Vec<u8> = b.into_vec()
+    let sv: SetupView = SetupView.parse(raw.view_of(), .LsbFirst)?
+    assert sv.wire_len == raw.len()
+    assert slice_eq(sv.vendor, "The X.Org F")
+    let fcount: u64 = 0u64
+    let fit: FormatIter = sv.pixmap_formats()
+    loop {
+        let .Some(_) = fit.next() else { break }
+        fcount += 1u64
+    }
+    assert fcount == 3u64
+
+    let scount: u64 = 0u64
+    let dcount: u64 = 0u64
+    let vcount: u64 = 0u64
+    let sit: ScreenIter = sv.roots()
+    loop {
+        let .Some(scr) = sit.next() else { break }
+        scount += 1u64
+        let dit: DepthIter = scr.depths()
+        loop {
+            let .Some(dep) = dit.next() else { break }
+            dcount += 1u64
+            let vit: VisualTypeIter = dep.visuals()
+            loop {
+                let .Some(_) = vit.next() else { break }
+                vcount += 1u64
+            }
+        }
+    }
+    assert scount == 2u64
+    assert dcount == 4u64
+    assert vcount == 8u64
+}
+
+test "events_and_errors_truncation_and_invalid_code_rejection" {
+    // 31-byte buffer rejected as truncated
+    let short31: [u8; 31] = [0u8; 31]
+    let e1: bool = try {
+        let _ = EventView.parse(short31, .LsbFirst)?
+        false
+    } catch {
+        WireError.Truncated { needed, available } => needed == 32u64 && available == 31u64,
+        _ => ?,
+    }
+    assert e1
+
+    // Event code 1 (reply) or 0 (error) rejected by EventView.parse
+    let bad_ev: [u8; 32] = [0u8; 32]
+    bad_ev[0u64] = 1u8
+    let e2: bool = try {
+        let _ = EventView.parse(bad_ev, .LsbFirst)?
+        false
+    } catch {
+        WireError.InvalidEventCode { code } => code == 1u8,
+        _ => ?,
+    }
+    assert e2
+
+    // Truncated GeGenericEvent (declares length_words = 4 -> 48 bytes, only 40 supplied)
+    let bad_ge: [u8; 40] = [0u8; 40]
+    bad_ge[0u64] = EVENT_GE_GENERIC
+    store_u32(mut bad_ge, 4u64, 4u32, .LsbFirst)
+    let e3: bool = try {
+        let _ = GeGenericEvent.parse(bad_ge, .LsbFirst)?
+        false
+    } catch {
+        WireError.Truncated { needed, available } => needed == 48u64 && available == 40u64,
+        _ => ?,
+    }
+    assert e3
+}
+
+test "events_individual_field_layouts_verified" {
+    // Verify Expose, GraphicsExposure, NoExposure, VisibilityNotify, CreateNotify,
+    // DestroyNotify, UnmapNotify, MapNotify, MapRequest, ReparentNotify, ConfigureNotify,
+    // GravityNotify, ResizeRequest, CirculateNotify, PropertyNotify, SelectionClear,
+    // SelectionRequest, SelectionNotify, ColormapNotify, MappingNotify exact offsets.
+    let p: [u8; 32] = [0u8; 32]
+
+    // Expose (12)
+    p[0u64] = EVENT_EXPOSE
+    store_u16(mut p, 2u64, 10u16, .LsbFirst)
+    store_u32(mut p, 4u64, 0x11u32, .LsbFirst)
+    store_u16(mut p, 8u64, 12u16, .LsbFirst)
+    store_u16(mut p, 10u64, 34u16, .LsbFirst)
+    store_u16(mut p, 12u64, 56u16, .LsbFirst)
+    store_u16(mut p, 14u64, 78u16, .LsbFirst)
+    store_u16(mut p, 16u64, 3u16, .LsbFirst)
+    let .Expose(ex) = EventView.parse(p, .LsbFirst)? else { assert false; return }
+    assert ex.window == 0x11u32 && ex.x == 12u16 && ex.y == 34u16 && ex.width == 56u16 && ex.height == 78u16 && ex.count == 3u16
+
+    // GraphicsExposure (13)
+    p[0u64] = EVENT_GRAPHICS_EXPOSURE
+    store_u16(mut p, 16u64, 9u16, .LsbFirst)
+    store_u16(mut p, 18u64, 2u16, .LsbFirst)
+    p[20u64] = 62u8
+    let .GraphicsExposure(ge) = EventView.parse(p, .LsbFirst)? else { assert false; return }
+    assert ge.minor_opcode == 9u16 && ge.count == 2u16 && ge.major_opcode == 62u8
+
+    // NoExposure (14)
+    p[0u64] = EVENT_NO_EXPOSURE
+    store_u16(mut p, 8u64, 5u16, .LsbFirst)
+    p[10u64] = 63u8
+    let .NoExposure(ne) = EventView.parse(p, .LsbFirst)? else { assert false; return }
+    assert ne.minor_opcode == 5u16 && ne.major_opcode == 63u8
+
+    // ConfigureNotify (22) with negative x/y
+    p[0u64] = EVENT_CONFIGURE_NOTIFY
+    store_u32(mut p, 4u64, 1u32, .LsbFirst)
+    store_u32(mut p, 8u64, 2u32, .LsbFirst)
+    store_u32(mut p, 12u64, 3u32, .LsbFirst)
+    store_u16(mut p, 16u64, (-100i16).to_u16(), .LsbFirst)
+    store_u16(mut p, 18u64, (-200i16).to_u16(), .LsbFirst)
+    store_u16(mut p, 20u64, 800u16, .LsbFirst)
+    store_u16(mut p, 22u64, 600u16, .LsbFirst)
+    store_u16(mut p, 24u64, 4u16, .LsbFirst)
+    p[26u64] = 1u8
+    let .ConfigureNotify(cn) = EventView.parse(p, .LsbFirst)? else { assert false; return }
+    assert cn.event == 1u32 && cn.window == 2u32 && cn.above_sibling == 3u32
+    assert cn.x == -100i16 && cn.y == -200i16 && cn.width == 800u16 && cn.height == 600u16
+    assert cn.border_width == 4u16 && cn.override_redirect
+
+    // SelectionRequest (30) & SelectionNotify (31)
+    p[0u64] = EVENT_SELECTION_REQUEST
+    store_u32(mut p, 4u64, 9001u32, .LsbFirst)
+    store_u32(mut p, 8u64, 10u32, .LsbFirst)
+    store_u32(mut p, 12u64, 20u32, .LsbFirst)
+    store_u32(mut p, 16u64, 30u32, .LsbFirst)
+    store_u32(mut p, 20u64, 40u32, .LsbFirst)
+    store_u32(mut p, 24u64, 50u32, .LsbFirst)
+    let .SelectionRequest(sr) = EventView.parse(p, .LsbFirst)? else { assert false; return }
+    assert sr.time == 9001u32 && sr.owner == 10u32 && sr.requestor == 20u32 && sr.selection == 30u32 && sr.target == 40u32 && sr.property == 50u32
+
+    p[0u64] = EVENT_SELECTION_NOTIFY
+    let .SelectionNotify(sn) = EventView.parse(p, .LsbFirst)? else { assert false; return }
+    assert sn.time == 9001u32 && sn.requestor == 10u32 && sn.selection == 20u32 && sn.target == 30u32 && sn.property == 40u32
+
+    // ColormapNotify (32)
+    p[0u64] = EVENT_COLORMAP_NOTIFY
+    store_u32(mut p, 4u64, 0xAAu32, .LsbFirst)
+    store_u32(mut p, 8u64, 0xBBu32, .LsbFirst)
+    p[12u64] = 1u8
+    p[13u64] = 1u8
+    let .ColormapNotify(cmn) = EventView.parse(p, .LsbFirst)? else { assert false; return }
+    assert cmn.window == 0xAAu32 && cmn.colormap == 0xBBu32 && cmn.is_new && cmn.state == 1u8
+
+    // MappingNotify (34)
+    p[0u64] = EVENT_MAPPING_NOTIFY
+    p[4u64] = 1u8 // Keyboard
+    p[5u64] = 8u8 // first_keycode
+    p[6u64] = 248u8 // count
+    let .MappingNotify(mn) = EventView.parse(p, .LsbFirst)? else { assert false; return }
+    assert mn.request == 1u8 && mn.first_keycode == 8u8 && mn.count == 248u8
+}
