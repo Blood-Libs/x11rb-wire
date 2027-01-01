@@ -1,0 +1,28 @@
+# x11rb-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc X11 Core Wire Protocol codec: LsbFirst/MsbFirst Setup, all 33 events + GeGeneric, errors, 10 replies, 16 requests, .Xauthority & SliceX11Writer
+
+- Version: v0.1.0
+- Package name: x11rb_wire
+- Install: `blood pkg add github:Blood-Libs/x11rb-wire@v0.1.0 --name x11rb_wire`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/x11rb-wire
+- Docs: https://blood-libs.github.io/x11rb-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.108 ms vs Rust 0.133 ms (1.23x Rust/Blood)
+- WASM32: Blood 0.113 ms vs Rust 0.154 ms
+- Native ELF: Blood 171.0 KiB vs Rust 374.3 KiB (-54%)
+- Peak RSS: Blood 1900 KiB vs Rust 2156 KiB (-12%)
+
+## Modules (7 source files, 6492 LOC, 23 pub fn)
+- `error.blood` (754 LOC, 17 pub fn, 187 pub types)
+- `events.blood` (1068 LOC, 3 pub fn, 34 pub types)
+- `replies.blood` (499 LOC, 0 pub fn, 12 pub types)
+- `requests.blood` (577 LOC, 0 pub fn, 22 pub types)
+- `setup.blood` (654 LOC, 1 pub fn, 18 pub types)
+- `writer.blood` (1037 LOC, 0 pub fn, 2 pub types)
+- `xauth.blood` (210 LOC, 2 pub fn, 12 pub types)
